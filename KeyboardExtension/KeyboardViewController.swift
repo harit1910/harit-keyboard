@@ -42,8 +42,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private let emojiTabStack = UIStackView()
     private var emojiTabButtons: [UIButton] = []
     private var selectedEmojiCategory = 0
+    private let panelHeader = UIStackView()
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
+    private var panelScrollHeight: NSLayoutConstraint!
 
     // MARK: Colours (light / dark from settings or system)
     private var isDark: Bool {
@@ -171,24 +173,40 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         keysStack.spacing = 10
         rootStack.addArrangedSubview(keysStack)
 
+        // Fixed clean header for clipboard / settings / language.
+        // It stays put while the cards below scroll, like the
+        // prototype, instead of scrolling away or clipping.
+        panelHeader.axis = .horizontal
+        panelHeader.alignment = .center
+        panelHeader.spacing = 8
+        panelHeader.isLayoutMarginsRelativeArrangement = true
+        panelHeader.layoutMargins = UIEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
+        panelHeader.isHidden = true
+        panelHeader.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        rootStack.addArrangedSubview(panelHeader)
+
         panelScroll.isHidden = true
+        panelScroll.backgroundColor = .clear
         panelScroll.contentInsetAdjustmentBehavior = .never
         panelScroll.clipsToBounds = true
+        panelScroll.showsVerticalScrollIndicator = false
         panelStack.axis = .vertical
-        panelStack.spacing = 8
+        panelStack.spacing = 10
         panelStack.alignment = .fill
         panelStack.distribution = .fill
         panelStack.translatesAutoresizingMaskIntoConstraints = false
         panelScroll.addSubview(panelStack)
         NSLayoutConstraint.activate([
-            panelStack.leadingAnchor.constraint(equalTo: panelScroll.leadingAnchor, constant: 8),
-            panelStack.trailingAnchor.constraint(equalTo: panelScroll.trailingAnchor, constant: -8),
-            panelStack.topAnchor.constraint(equalTo: panelScroll.topAnchor, constant: 10),
-            panelStack.bottomAnchor.constraint(equalTo: panelScroll.bottomAnchor, constant: -10),
-            panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor, constant: -16)
+            panelStack.leadingAnchor.constraint(equalTo: panelScroll.leadingAnchor, constant: 4),
+            panelStack.trailingAnchor.constraint(equalTo: panelScroll.trailingAnchor, constant: -4),
+            panelStack.topAnchor.constraint(equalTo: panelScroll.topAnchor, constant: 6),
+            panelStack.bottomAnchor.constraint(equalTo: panelScroll.bottomAnchor, constant: -12),
+            panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor, constant: -8)
         ])
         rootStack.addArrangedSubview(panelScroll)
-        panelScroll.heightAnchor.constraint(equalToConstant: 250).isActive = true
+        // Header (44) + spacing (5) + scroll (201) = 250, keys height.
+        panelScrollHeight = panelScroll.heightAnchor.constraint(equalToConstant: 250)
+        panelScrollHeight.isActive = true
 
         buildEmojiContainer()
         rootStack.addArrangedSubview(emojiContainer)
@@ -595,13 +613,55 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func buildLanguagePanel() {
         clearPanel()
-        addPanelTitle("Keyboard language")
+        setPanelHeader(title: "Language", trailingText: nil)
         for lang in Shared.enabledLanguages {
-            let b = panelButton(title: (lang == language ? "✓  " : "     ") + lang.displayName)
-            b.addAction(UIAction { [weak self] _ in self?.setLanguage(lang) }, for: .touchUpInside)
-            panelStack.addArrangedSubview(b)
+            let selected = (lang == language)
+            let card = makePanelCard()
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.alignment = .center
+            row.spacing = 8
+            row.isLayoutMarginsRelativeArrangement = true
+            row.layoutMargins = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
+            row.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+                row.topAnchor.constraint(equalTo: card.topAnchor),
+                row.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+            ])
+            let name = UILabel()
+            name.text = lang.displayName
+            name.font = .systemFont(ofSize: 16, weight: selected ? .semibold : .regular)
+            name.textColor = textColor
+            row.addArrangedSubview(name)
+            let check = UILabel()
+            check.text = selected ? "✓" : ""
+            check.font = .systemFont(ofSize: 17, weight: .bold)
+            check.textColor = accent
+            check.textAlignment = .right
+            check.widthAnchor.constraint(equalToConstant: 28).isActive = true
+            row.addArrangedSubview(check)
+            card.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
+            let tap = UIButton(type: .system)
+            tap.backgroundColor = .clear
+            tap.accessibilityLabel = lang.displayName
+            tap.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(tap)
+            NSLayoutConstraint.activate([
+                tap.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                tap.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+                tap.topAnchor.constraint(equalTo: card.topAnchor),
+                tap.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+            ])
+            tap.addAction(UIAction { [weak self] _ in
+                self?.feedback()
+                self?.setLanguage(lang)
+            }, for: .touchUpInside)
+            panelStack.addArrangedSubview(card)
         }
-        addPanelTitle("Tip: use the system globe below the keyboard to switch iPhone keyboards. Enable/disable languages in the Harit Keyboard app → Settings.")
+        addPanelTitle("Tap EN / ગુ / हि on the keyboard to switch quickly.")
     }
 
     // MARK: - Panels (emoji / clipboard / language)
@@ -612,16 +672,88 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         keysStack.isHidden = !showKeys
         emojiContainer.isHidden = (newPanel != .emoji)
         panelScroll.isHidden = showKeys || newPanel == .emoji
+        let hasHeader = (newPanel == .clipboard || newPanel == .settings || newPanel == .language)
+        panelHeader.isHidden = !hasHeader
+        panelScrollHeight.constant = hasHeader ? 201 : 250
+        view.backgroundColor = bgColor
     }
 
     private func clearPanel() {
         panelStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        panelScroll.setContentOffset(.zero, animated: false)
+    }
+
+    /// Fixed header: title left, optional count, ABC back button right.
+    private func setPanelHeader(title: String, trailingText: String?) {
+        panelHeader.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let label = UILabel()
+        label.text = title
+        label.font = .systemFont(ofSize: 17, weight: .semibold)
+        label.textColor = textColor
+        label.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        panelHeader.addArrangedSubview(label)
+        if let trailingText {
+            let count = UILabel()
+            count.text = trailingText
+            count.font = .systemFont(ofSize: 13, weight: .semibold)
+            count.textColor = .secondaryLabel
+            count.setContentHuggingPriority(.required, for: .horizontal)
+            panelHeader.addArrangedSubview(count)
+        }
+        let abc = UIButton(type: .system)
+        abc.setTitle("ABC", for: .normal)
+        abc.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        abc.setTitleColor(textColor, for: .normal)
+        abc.backgroundColor = keyColor
+        abc.layer.cornerRadius = 10
+        abc.layer.shadowColor = UIColor.black.cgColor
+        abc.layer.shadowOpacity = isDark ? 0 : 0.08
+        abc.layer.shadowRadius = 3
+        abc.layer.shadowOffset = CGSize(width: 0, height: 1)
+        abc.accessibilityLabel = "Back to keyboard"
+        abc.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        abc.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        abc.setContentHuggingPriority(.required, for: .horizontal)
+        abc.addAction(UIAction { [weak self] _ in
+            self?.feedback()
+            self?.showPanel(.keys)
+            self?.rebuildKeys()
+        }, for: .touchUpInside)
+        panelHeader.addArrangedSubview(abc)
+    }
+
+    /// Clean white rounded card used by clipboard/settings/language.
+    private func makePanelCard() -> UIView {
+        let card = UIView()
+        card.backgroundColor = keyColor
+        card.layer.cornerRadius = 12
+        card.layer.shadowColor = UIColor.black.cgColor
+        card.layer.shadowOpacity = isDark ? 0 : 0.07
+        card.layer.shadowRadius = 4
+        card.layer.shadowOffset = CGSize(width: 0, height: 1)
+        card.setContentCompressionResistancePriority(.required, for: .vertical)
+        return card
+    }
+
+    private func makePanelIconButton(systemName: String, tint: UIColor,
+                                     label: String) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setImage(UIImage(systemName: systemName), for: .normal)
+        b.tintColor = tint
+        b.backgroundColor = bgColor
+        b.layer.cornerRadius = 18
+        b.accessibilityLabel = label
+        b.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        b.setContentHuggingPriority(.required, for: .horizontal)
+        b.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return b
     }
 
     private func addPanelTitle(_ text: String) {
         let label = UILabel()
         label.text = text
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.font = .systemFont(ofSize: 13)
         label.textColor = .secondaryLabel
         label.numberOfLines = 0
         label.setContentCompressionResistancePriority(.required, for: .vertical)
@@ -635,12 +767,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.setTitleColor(textColor, for: .normal)
         b.titleLabel?.font = .systemFont(ofSize: 16)
         b.contentHorizontalAlignment = .left
-        b.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        b.contentEdgeInsets = UIEdgeInsets(top: 10, left: 14, bottom: 10, right: 14)
         b.titleLabel?.lineBreakMode = .byTruncatingTail
         b.setContentCompressionResistancePriority(.required, for: .vertical)
         b.backgroundColor = keyColor
-        b.layer.cornerRadius = 8
-        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        b.layer.cornerRadius = 12
+        b.layer.shadowColor = UIColor.black.cgColor
+        b.layer.shadowOpacity = isDark ? 0 : 0.07
+        b.layer.shadowRadius = 4
+        b.layer.shadowOffset = CGSize(width: 0, height: 1)
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
         return b
     }
 
@@ -893,10 +1029,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func buildSettingsPanel() {
         clearPanel()
-        addPanelTitle("Keyboard settings")
-        if !Shared.appGroupAvailable {
-            addPanelTitle("Note: app Settings cannot reach this keyboard on this install (signer removed the shared App Group). Change settings here instead — they apply immediately.")
-        }
+        setPanelHeader(title: "Settings", trailingText: nil)
         addSettingRow(title: "Auto spell change after space",
                       isOn: Shared.autoCorrectEnabled,
                       key: Shared.Key.autoCorrect)
@@ -906,32 +1039,43 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         addSettingRow(title: "Key click sound",
                       isOn: Shared.keySoundEnabled,
                       key: Shared.Key.keySound)
-        let back = panelButton(title: "←  Back to keyboard")
-        back.addAction(UIAction { [weak self] _ in
-            self?.showPanel(.keys); self?.rebuildKeys()
-        }, for: .touchUpInside)
-        panelStack.addArrangedSubview(back)
+        if !Shared.appGroupAvailable {
+            addPanelTitle("Settings changed here apply immediately.")
+        }
     }
 
     private func addSettingRow(title: String, isOn: Bool, key: String) {
+        let card = makePanelCard()
         let row = UIStackView()
         row.axis = .horizontal
-        row.spacing = 8
+        row.spacing = 10
         row.alignment = .center
+        row.isLayoutMarginsRelativeArrangement = true
+        row.layoutMargins = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 12)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            row.topAnchor.constraint(equalTo: card.topAnchor),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+        ])
         let label = UILabel()
         label.text = title
         label.font = .systemFont(ofSize: 16)
         label.textColor = textColor
+        label.numberOfLines = 2
         row.addArrangedSubview(label)
         let toggle = UISwitch()
         toggle.isOn = isOn
+        toggle.setContentHuggingPriority(.required, for: .horizontal)
         toggle.addAction(UIAction { action in
             guard let sender = action.sender as? UISwitch else { return }
             Shared.setBool(sender.isOn, forKey: key)
         }, for: .valueChanged)
         row.addArrangedSubview(toggle)
-        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
-        panelStack.addArrangedSubview(row)
+        card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+        panelStack.addArrangedSubview(card)
     }
 
     // MARK: Clipboard
@@ -949,16 +1093,105 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private func buildClipboardPanel() {
         clearPanel()
         let items = ClipboardStore.load()
-        addPanelTitle("Clipboard — last \(ClipboardStore.maxItems) copies (tap to paste)")
+        setPanelHeader(title: "Clipboard",
+                       trailingText: "\(items.count)/\(ClipboardStore.maxItems)")
+
         if items.isEmpty {
-            addPanelTitle("Nothing copied yet. Copy text in any app, then open this panel. Allow Full Access for clipboard history to work.")
+            let card = makePanelCard()
+            let stack = UIStackView()
+            stack.axis = .vertical
+            stack.alignment = .center
+            stack.spacing = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.centerXAnchor.constraint(equalTo: card.centerXAnchor),
+                stack.centerYAnchor.constraint(equalTo: card.centerYAnchor),
+                stack.leadingAnchor.constraint(greaterThanOrEqualTo: card.leadingAnchor, constant: 16),
+                stack.trailingAnchor.constraint(lessThanOrEqualTo: card.trailingAnchor, constant: -16)
+            ])
+            let icon = UILabel()
+            icon.text = "📋"
+            icon.font = .systemFont(ofSize: 34)
+            icon.textAlignment = .center
+            stack.addArrangedSubview(icon)
+            let title = UILabel()
+            title.text = "No copies yet"
+            title.font = .systemFont(ofSize: 16, weight: .semibold)
+            title.textColor = textColor
+            title.textAlignment = .center
+            stack.addArrangedSubview(title)
+            let subtitle = UILabel()
+            subtitle.text = "Copied text will appear here."
+            subtitle.font = .systemFont(ofSize: 13)
+            subtitle.textColor = .secondaryLabel
+            subtitle.textAlignment = .center
+            subtitle.numberOfLines = 2
+            stack.addArrangedSubview(subtitle)
+            card.heightAnchor.constraint(equalToConstant: 150).isActive = true
+            panelStack.addArrangedSubview(card)
+            return
         }
+
         for item in items {
+            let card = makePanelCard()
             let row = UIStackView()
             row.axis = .horizontal
-            row.spacing = 6
-            let paste = panelButton(title: (item.pinned ? "📌 " : "") + item.text)
-            paste.titleLabel?.lineBreakMode = .byTruncatingTail
+            row.spacing = 8
+            row.alignment = .center
+            row.isLayoutMarginsRelativeArrangement = true
+            row.layoutMargins = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 10)
+            row.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(row)
+            NSLayoutConstraint.activate([
+                row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+                row.topAnchor.constraint(equalTo: card.topAnchor),
+                row.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+            ])
+
+            let text = UILabel()
+            text.text = item.text
+            text.font = .systemFont(ofSize: 15)
+            text.textColor = textColor
+            text.numberOfLines = 2
+            text.lineBreakMode = .byTruncatingTail
+            text.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            row.addArrangedSubview(text)
+
+            let pin = makePanelIconButton(
+                systemName: item.pinned ? "pin.fill" : "pin",
+                tint: item.pinned ? .systemOrange : .secondaryLabel,
+                label: item.pinned ? "Unpin copy" : "Pin copy")
+            pin.addAction(UIAction { [weak self] _ in
+                self?.feedback()
+                _ = ClipboardStore.togglePin(id: item.id)
+                self?.buildClipboardPanel()
+            }, for: .touchUpInside)
+            row.addArrangedSubview(pin)
+
+            let del = makePanelIconButton(
+                systemName: "trash", tint: .systemRed, label: "Delete copy")
+            del.addAction(UIAction { [weak self] _ in
+                self?.feedback()
+                _ = ClipboardStore.delete(id: item.id)
+                self?.buildClipboardPanel()
+            }, for: .touchUpInside)
+            row.addArrangedSubview(del)
+
+            // Text-area tap pastes; pin/delete keep their own tap area.
+            let paste = UIButton(type: .system)
+            paste.backgroundColor = .clear
+            paste.accessibilityLabel = "Paste: \(item.text)"
+            paste.translatesAutoresizingMaskIntoConstraints = false
+            card.addSubview(paste)
+            NSLayoutConstraint.activate([
+                paste.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+                paste.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -100),
+                paste.topAnchor.constraint(equalTo: card.topAnchor),
+                paste.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+            ])
             paste.addAction(UIAction { [weak self] _ in
                 self?.feedback()
                 self?.textDocumentProxy.insertText(item.text)
@@ -966,35 +1199,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 self?.rebuildKeys()
                 self?.updateSuggestions()
             }, for: .touchUpInside)
-            row.addArrangedSubview(paste)
 
-            let pin = UIButton(type: .system)
-            pin.setImage(UIImage(systemName: item.pinned ? "pin.slash" : "pin"), for: .normal)
-            pin.tintColor = .systemOrange
-            pin.widthAnchor.constraint(equalToConstant: 40).isActive = true
-            pin.addAction(UIAction { [weak self] _ in
-                _ = ClipboardStore.togglePin(id: item.id)
-                self?.buildClipboardPanel()
-            }, for: .touchUpInside)
-            row.addArrangedSubview(pin)
-
-            let del = UIButton(type: .system)
-            del.setImage(UIImage(systemName: "trash"), for: .normal)
-            del.tintColor = .systemRed
-            del.widthAnchor.constraint(equalToConstant: 40).isActive = true
-            del.addAction(UIAction { [weak self] _ in
-                _ = ClipboardStore.delete(id: item.id)
-                self?.buildClipboardPanel()
-            }, for: .touchUpInside)
-            row.addArrangedSubview(del)
-
-            panelStack.addArrangedSubview(row)
+            card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+            panelStack.addArrangedSubview(card)
         }
-        let back = panelButton(title: "←  Back to keyboard")
-        back.addAction(UIAction { [weak self] _ in
-            self?.showPanel(.keys); self?.rebuildKeys()
-        }, for: .touchUpInside)
-        panelStack.addArrangedSubview(back)
     }
 
     /// Picks up newly copied text. Reading the pasteboard from a
