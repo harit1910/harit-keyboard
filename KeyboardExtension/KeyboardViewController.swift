@@ -5,9 +5,9 @@ final class KeyButton: UIButton {
     var secondary: String?
 }
 
-/// Harit Keyboard: Apple-clean design (no number row on the main
-/// keyboard — numbers are on the 123 page, no small secondary
-/// characters on any key), EN / ગુજરાતી / हिन्दी layouts,
+/// Harit Keyboard: Apple-clean design (always-visible number row,
+/// no small secondary characters on any key, language button in
+/// the bottom row), EN / ગુજરાતી / हिन्दी layouts,
 /// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
 final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
@@ -32,7 +32,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private let fixAllButton = UIButton(type: .system)
     private let clipboardButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
-    private let languageButton = UIButton(type: .system)
     private let keysStack = UIStackView()
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
@@ -123,16 +122,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             suggestionStack.addArrangedSubview(b)
             b.widthAnchor.constraint(equalTo: suggestionButtons[0].widthAnchor).isActive = (i > 0)
         }
-        languageButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
-        languageButton.setTitleColor(accent, for: .normal)
-        languageButton.accessibilityLabel = "Keyboard language"
-        languageButton.addTarget(self, action: #selector(languageTapped), for: .touchUpInside)
-        let langHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
-        langHold.minimumPressDuration = 0.45
-        languageButton.addGestureRecognizer(langHold)
-        languageButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
-        suggestionStack.addArrangedSubview(languageButton)
-
         fixAllButton.setTitle("Fix all", for: .normal)
         fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         fixAllButton.setTitleColor(accent, for: .normal)
@@ -173,7 +162,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor)
         ])
         rootStack.addArrangedSubview(panelScroll)
-        panelScroll.heightAnchor.constraint(equalToConstant: 202).isActive = true
+        panelScroll.heightAnchor.constraint(equalToConstant: 250).isActive = true
 
         popupLabel.isHidden = true
         popupLabel.textAlignment = .center
@@ -213,24 +202,31 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
+    /// Always-visible number row. Long-press a digit for its symbol
+    /// (! @ # ...); no small secondary symbol is shown on the key.
+    private func numberRowDefs() -> [KeyDef] {
+        Array(zip(Array("1234567890"), Array("!@#$%^&*()")))
+            .map { pair in (primary: String(pair.0), secondary: String(pair.1) as String?) }
+    }
+
     private func symbolRows() -> [[String]] {
-        // Numbers first (123 page), then symbols / vowels.
-        let digits = ["1","2","3","4","5","6","7","8","9","0"]
+        // Symbols / vowels only: digits are on the always-visible
+        // number row above, so no duplicate digit row here.
         switch language {
         case .english:
-            return [digits,
+            return [
                 ["-","/",":",";","(",")","$","&","@","\""],
                 [".",",","?","!","'","#","%","*","+","="],
                 ["_","\\","|","~","<",">","€","£","¥","•"]
             ]
         case .gujarati:
-            return [digits,
+            return [
                 ["અ","આ","ઇ","ઈ","ઉ","ઊ","એ","ઐ","ઓ","ઔ"],
                 ["ા","િ","ી","ુ","ૂ","ે","ૈ","ો","ૌ","્"],
                 ["ષ","સ","હ","ળ","ં","ઃ","ઁ","ૐ",".","?"]
             ]
         case .hindi:
-            return [digits,
+            return [
                 ["अ","आ","इ","ई","उ","ऊ","ए","ऐ","ओ","औ"],
                 ["ा","ि","ी","ु","ू","े","ै","ो","ौ","्"],
                 ["ष","स","ह","क्ष","त्र","ज्ञ","ं","ः","।","?"]
@@ -242,10 +238,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         view.backgroundColor = bgColor
         keysStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
-        languageButton.setTitle(language.shortLabel, for: .normal)
 
-        // No number row on the main keyboard (Apple-like 4 rows);
-        // numbers live on the 123 symbols page.
+        // Always-visible number row, on the main keyboard and
+        // above the 123 symbols page.
+        keysStack.addArrangedSubview(makeRow(numberRowDefs()))
+
         if panel == .symbols {
             for row in symbolRows() {
                 keysStack.addArrangedSubview(makeRow(row.map { (primary: $0, secondary: nil) }))
@@ -281,9 +278,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func bottomRow(symbolsActive: Bool) -> UIStackView {
-        // Apple-style bottom row: 123 / emoji / very wide blank space /
-        // return. Language lives in the suggestion bar;
-        // comma/period are on the symbols page.
+        // Bottom row: 123 / emoji / language (EN/ગુ/हि) / wide blank
+        // space / return. No globe (iOS shows its own below).
+        // Comma/period are on the symbols page.
         let symbolsKey = makeSpecialKey(title: symbolsActive ? "ABC" : "123", systemImage: nil,
                                         action: #selector(symbolsTapped))
         symbolsKey.titleLabel?.font = .systemFont(ofSize: 17)
@@ -293,6 +290,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiHold.minimumPressDuration = 0.45
         emojiKey.addGestureRecognizer(emojiHold)
 
+        let languageKey = makeSpecialKey(title: language.shortLabel, systemImage: nil,
+                                         action: #selector(languageTapped))
+        languageKey.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
+        languageKey.accessibilityLabel = "Keyboard language, tap to change, long press to choose"
+        let languageHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
+        languageHold.minimumPressDuration = 0.45
+        languageKey.addGestureRecognizer(languageHold)
+
         let space = makeSpecialKey(title: nil, systemImage: nil, action: #selector(spaceTapped))
         space.accessibilityLabel = "Space"
         let returnKey = makeSpecialKey(title: nil, systemImage: "arrow.turn.down.left",
@@ -300,7 +305,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         returnKey.accessibilityLabel = "Return"
 
         return makeWeightedRow([
-            (symbolsKey, 1.25), (emojiKey, 1.05), (space, 5.2), (returnKey, 1.9)
+            (symbolsKey, 1.25), (emojiKey, 1.0), (languageKey, 1.0),
+            (space, 4.6), (returnKey, 1.7)
         ])
     }
 
