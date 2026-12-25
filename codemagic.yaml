@@ -1,0 +1,58 @@
+workflows:
+  ios-unsigned-ipa:
+    name: Harit Keyboard unsigned IPA
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Generate app icon if missing
+        script: |
+          ICON="HaritKeyboard/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          if [ ! -f "$ICON" ]; then
+            python3 - <<'PY'
+          import struct, zlib
+          w=h=1024
+          raw=b''.join(b'\x00'+bytes([37,99,235,255])*w for _ in range(h))
+          def chunk(t,d):
+              c=t+d
+              return struct.pack('>I',len(d))+c+struct.pack('>I',zlib.crc32(c)&0xffffffff)
+          png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('>IIBBBBB',w,h,8,6,0,0,0))+chunk(b'IDAT',zlib.compress(raw))+chunk(b'IEND',b'')
+          open('HaritKeyboard/Assets.xcassets/AppIcon.appiconset/icon-1024.png','wb').write(png)
+          PY
+          fi
+      - name: Generate Xcode project
+        script: xcodegen generate
+      - name: Build unsigned app
+        script: |
+          xcodebuild \
+            -project HaritKeyboard.xcodeproj \
+            -scheme HaritKeyboard \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package unsigned IPA
+        script: |
+          APP_PATH=$(find build -name "HaritKeyboard.app" -type d | head -n 1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          rm -rf Payload HaritKeyboard.ipa
+          mkdir Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r HaritKeyboard.ipa Payload
+          ls -lh HaritKeyboard.ipa
+    artifacts:
+      - HaritKeyboard.ipa
