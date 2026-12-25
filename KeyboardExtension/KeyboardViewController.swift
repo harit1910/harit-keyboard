@@ -5,8 +5,10 @@ final class KeyButton: UIButton {
     var secondary: String?
 }
 
-/// Harit Keyboard: clean design, always-visible number row,
-/// EN / ગુજરાતી / हिन्दी layouts, spell-check-only suggestion bar,
+/// Harit Keyboard: Apple-clean design (no number row on the main
+/// keyboard — numbers are on the 123 page, no small secondary
+/// characters on any key), EN / ગુજરાતી / हिन्दी layouts,
+/// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
 final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
 
@@ -187,10 +189,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private typealias KeyDef = (primary: String, secondary: String?)
 
-    private var numberRow: [KeyDef] {
-        zip(Array("1234567890"), Array("!@#$%^&*()")).map { pair in (primary: String(pair.0), secondary: String(pair.1) as String?) }
-    }
-
     private func letterRows() -> [[KeyDef]] {
         switch language {
         case .english:
@@ -216,21 +214,23 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func symbolRows() -> [[String]] {
+        // Numbers first (123 page), then symbols / vowels.
+        let digits = ["1","2","3","4","5","6","7","8","9","0"]
         switch language {
         case .english:
-            return [
+            return [digits,
                 ["-","/",":",";","(",")","$","&","@","\""],
                 [".",",","?","!","'","#","%","*","+","="],
                 ["_","\\","|","~","<",">","€","£","¥","•"]
             ]
         case .gujarati:
-            return [
+            return [digits,
                 ["અ","આ","ઇ","ઈ","ઉ","ઊ","એ","ઐ","ઓ","ઔ"],
                 ["ા","િ","ી","ુ","ૂ","ે","ૈ","ો","ૌ","્"],
                 ["ષ","સ","હ","ળ","ં","ઃ","ઁ","ૐ",".","?"]
             ]
         case .hindi:
-            return [
+            return [digits,
                 ["अ","आ","इ","ई","उ","ऊ","ए","ऐ","ओ","औ"],
                 ["ा","ि","ी","ु","ू","े","ै","ो","ौ","्"],
                 ["ष","स","ह","क्ष","त्र","ज्ञ","ं","ः","।","?"]
@@ -244,8 +244,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
         languageButton.setTitle(language.shortLabel, for: .normal)
 
-        keysStack.addArrangedSubview(makeRow(numberRow))
-
+        // No number row on the main keyboard (Apple-like 4 rows);
+        // numbers live on the 123 symbols page.
         if panel == .symbols {
             for row in symbolRows() {
                 keysStack.addArrangedSubview(makeRow(row.map { (primary: $0, secondary: nil) }))
