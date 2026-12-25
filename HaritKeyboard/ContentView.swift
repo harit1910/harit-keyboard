@@ -148,9 +148,9 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("Typing") {
-                    Toggle("Auto-correct on space", isOn: $autoCorrect)
+                    Toggle("Auto spell change after space", isOn: $autoCorrect)
                         .onChange(of: autoCorrect) { Shared.setBool($0, forKey: Shared.Key.autoCorrect) }
-                    Toggle("Haptic feedback", isOn: $haptics)
+                    Toggle("Haptic touch", isOn: $haptics)
                         .onChange(of: haptics) { Shared.setBool($0, forKey: Shared.Key.haptics) }
                     Toggle("Key click sound", isOn: $keySound)
                         .onChange(of: keySound) { Shared.setBool($0, forKey: Shared.Key.keySound) }

@@ -70,8 +70,8 @@ enum Shared {
         return best?.value ?? defaultValue
     }
 
-    static var autoCorrectEnabled: Bool { bool(forKey: Key.autoCorrect, default: true) }
-    static var hapticsEnabled: Bool { bool(forKey: Key.haptics, default: true) }
+    static var autoCorrectEnabled: Bool { bool(forKey: Key.autoCorrect, default: false) }
+    static var hapticsEnabled: Bool { bool(forKey: Key.haptics, default: false) }
     static var keySoundEnabled: Bool { bool(forKey: Key.keySound, default: false) }
 
     enum Key {
@@ -85,12 +85,30 @@ enum Shared {
     }
 
     static func registerDefaults() {
+        // Haptics and auto-correct are OFF by default (user request).
+        // Sideloadly strips the App Group, so main-app toggles may never
+        // reach the keyboard; the keyboard must start OFF on its own and
+        // only turn ON from the in-keyboard gear settings.
         defaults.register(defaults: [
             Key.theme: "auto",
-            Key.autoCorrect: true,
-            Key.haptics: true,
+            Key.autoCorrect: false,
+            Key.haptics: false,
             Key.keySound: false
         ])
+        UserDefaults.standard.register(defaults: [
+            Key.autoCorrect: false,
+            Key.haptics: false,
+            Key.keySound: false
+        ])
+        // One-time migration for existing installs: older builds
+        // defaulted these ON, so force them OFF once in this process's
+        // local defaults. After this, the gear toggles control them.
+        let migrationKey = "settings.defaultsOffMigration.v1"
+        if !UserDefaults.standard.bool(forKey: migrationKey) {
+            setBool(false, forKey: Key.autoCorrect)
+            setBool(false, forKey: Key.haptics)
+            UserDefaults.standard.set(true, forKey: migrationKey)
+        }
     }
 }
 

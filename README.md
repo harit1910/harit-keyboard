@@ -119,8 +119,13 @@ App Group `group.com.harit.keyboard`. Minimum iOS 16.
   The code probes for the rewritten group ID automatically. If sharing is
   still unavailable on your install, app Settings cannot reach the
   keyboard — use the **gear button at the top-right of the keyboard**
-  instead: auto-correct, haptics and key sound toggles there apply
-  immediately and are remembered by the keyboard itself.
+  instead: auto spell change, haptic touch and key sound toggles there
+  apply immediately and are remembered by the keyboard itself.
+  **Sideloadly:** Sideloadly strips the App Group, so main-app settings
+  cannot reach the keyboard. Haptic touch and auto spell change after
+  space are therefore **OFF by default** in the keyboard; turn them ON
+  only from the gear settings inside the keyboard if wanted. Suggestion
+  tap correction and Fix all still work while auto change is OFF.
 - Custom keyboards cannot use the dictation microphone, and iOS switches to
   the system keyboard for password fields. This is an Apple rule for all
   third-party keyboards.

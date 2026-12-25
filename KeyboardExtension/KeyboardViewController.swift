@@ -671,10 +671,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if !Shared.appGroupAvailable {
             addPanelTitle("Note: app Settings cannot reach this keyboard on this install (signer removed the shared App Group). Change settings here instead — they apply immediately.")
         }
-        addSettingRow(title: "Auto-correct on space",
+        addSettingRow(title: "Auto spell change after space",
                       isOn: Shared.autoCorrectEnabled,
                       key: Shared.Key.autoCorrect)
-        addSettingRow(title: "Haptic feedback",
+        addSettingRow(title: "Haptic touch",
                       isOn: Shared.hapticsEnabled,
                       key: Shared.Key.haptics)
         addSettingRow(title: "Key click sound",
