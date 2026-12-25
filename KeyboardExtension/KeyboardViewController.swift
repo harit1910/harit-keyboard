@@ -6,7 +6,7 @@ final class KeyButton: UIButton {
 }
 
 /// Harit Keyboard: Apple-clean design (always-visible number row,
-/// small secondary symbols only on the A and Z rows, language
+/// small secondary symbols on A/Z rows and U/I/O/P, language
 /// button in the bottom row), EN / ગુજરાતી / हिन्दी layouts,
 /// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
@@ -25,6 +25,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var deleteTimer: Timer?
     private var pasteboardTimer: Timer?
     private var longPressFired = false
+    private var spaceDragMoved = false
+    private var spaceCursorConsumed: CGFloat = 0
+    private var suppressNextSpaceTap = false
 
     // MARK: Views
     private let rootStack = UIStackView()
@@ -41,7 +44,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var selectedEmojiCategory = 0
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
-    private let popupLabel = UILabel()
 
     // MARK: Colours (light / dark from settings or system)
     private var isDark: Bool {
@@ -122,12 +124,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         suggestionStack.axis = .horizontal
         suggestionStack.spacing = 4
         suggestionStack.distribution = .fill
+        suggestionStack.alignment = .fill
         for i in 0..<3 {
             let b = UIButton(type: .system)
             b.tag = i
             b.titleLabel?.font = .systemFont(ofSize: 16)
             b.titleLabel?.lineBreakMode = .byTruncatingTail
             b.setTitleColor(textColor, for: .normal)
+            b.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             b.addTarget(self, action: #selector(suggestionTapped(_:)), for: .touchUpInside)
             suggestionButtons.append(b)
             suggestionStack.addArrangedSubview(b)
@@ -137,21 +142,27 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         fixAllButton.setTitleColor(accent, for: .normal)
         fixAllButton.addTarget(self, action: #selector(fixAllTapped), for: .touchUpInside)
-        fixAllButton.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        fixAllButton.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        fixAllButton.setContentHuggingPriority(.required, for: .horizontal)
+        fixAllButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         suggestionStack.addArrangedSubview(fixAllButton)
 
         clipboardButton.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
         clipboardButton.tintColor = accent
         clipboardButton.accessibilityLabel = "Clipboard, last 20 copies"
         clipboardButton.addTarget(self, action: #selector(clipboardTapped), for: .touchUpInside)
-        clipboardButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        clipboardButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        clipboardButton.setContentHuggingPriority(.required, for: .horizontal)
+        clipboardButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         suggestionStack.addArrangedSubview(clipboardButton)
 
         settingsButton.setImage(UIImage(systemName: "gearshape"), for: .normal)
         settingsButton.tintColor = accent
         settingsButton.accessibilityLabel = "Keyboard settings"
         settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
-        settingsButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
+        settingsButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        settingsButton.setContentHuggingPriority(.required, for: .horizontal)
+        settingsButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         suggestionStack.addArrangedSubview(settingsButton)
         suggestionStack.heightAnchor.constraint(equalToConstant: 36).isActive = true
         rootStack.addArrangedSubview(suggestionStack)
@@ -161,16 +172,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         rootStack.addArrangedSubview(keysStack)
 
         panelScroll.isHidden = true
+        panelScroll.contentInsetAdjustmentBehavior = .never
+        panelScroll.clipsToBounds = true
         panelStack.axis = .vertical
         panelStack.spacing = 8
+        panelStack.alignment = .fill
+        panelStack.distribution = .fill
         panelStack.translatesAutoresizingMaskIntoConstraints = false
         panelScroll.addSubview(panelStack)
         NSLayoutConstraint.activate([
-            panelStack.leadingAnchor.constraint(equalTo: panelScroll.leadingAnchor),
-            panelStack.trailingAnchor.constraint(equalTo: panelScroll.trailingAnchor),
-            panelStack.topAnchor.constraint(equalTo: panelScroll.topAnchor),
-            panelStack.bottomAnchor.constraint(equalTo: panelScroll.bottomAnchor),
-            panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor)
+            panelStack.leadingAnchor.constraint(equalTo: panelScroll.leadingAnchor, constant: 8),
+            panelStack.trailingAnchor.constraint(equalTo: panelScroll.trailingAnchor, constant: -8),
+            panelStack.topAnchor.constraint(equalTo: panelScroll.topAnchor, constant: 10),
+            panelStack.bottomAnchor.constraint(equalTo: panelScroll.bottomAnchor, constant: -10),
+            panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor, constant: -16)
         ])
         rootStack.addArrangedSubview(panelScroll)
         panelScroll.heightAnchor.constraint(equalToConstant: 250).isActive = true
@@ -180,14 +195,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiContainer.heightAnchor.constraint(equalToConstant: 250).isActive = true
         emojiContainer.isHidden = true
 
-        popupLabel.isHidden = true
-        popupLabel.textAlignment = .center
-        popupLabel.font = .systemFont(ofSize: 28, weight: .semibold)
-        popupLabel.backgroundColor = keyColor
-        popupLabel.textColor = textColor
-        popupLabel.layer.cornerRadius = 10
-        popupLabel.layer.masksToBounds = true
-        view.addSubview(popupLabel)
+        // Character preview popup is always OFF (user request).
     }
 
     // MARK: Layouts
@@ -198,7 +206,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         switch language {
         case .english:
             let rows: [[(String, String)]] = [
-                Array(zip(Array("qwertyuiop"), Array("1234567890"))).map { pair in (String(pair.0), String(pair.1)) },
+                // Q row: small symbols shown only on U ,  I "  O .  P ?
+                // (long-press inserts them); other keys keep hidden
+                // long-press digits with no small label.
+                [("q","1"),("w","2"),("e","3"),("r","4"),("t","5"),
+                 ("y","6"),("u",","),("i","\""),("o","."),("p","?")],
                 Array(zip(Array("asdfghjkl"), Array("!@#$%&*()"))).map { pair in (String(pair.0), String(pair.1)) },
                 Array(zip(Array("zxcvbnm"), Array("-_+=:;'"))).map { pair in (String(pair.0), String(pair.1)) }
             ]
@@ -317,7 +329,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         languageKey.addGestureRecognizer(languageHold)
 
         let space = makeSpecialKey(title: nil, systemImage: nil, action: #selector(spaceTapped))
-        space.accessibilityLabel = "Space"
+        space.accessibilityLabel = "Space, drag to move cursor"
+        let spacePan = UIPanGestureRecognizer(target: self, action: #selector(spacePanned(_:)))
+        spacePan.cancelsTouchesInView = true
+        space.addGestureRecognizer(spacePan)
         let returnKey = makeSpecialKey(title: nil, systemImage: "arrow.turn.down.left",
                                        action: #selector(returnTapped))
         returnKey.accessibilityLabel = "Return"
@@ -367,9 +382,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let button = KeyButton(type: .custom)
         button.primary = def.primary
         button.secondary = def.secondary
-        // Apple-style uppercase labels; typing stays lowercase
-        // unless shift/caps is on (handled in keyTapped).
-        let shown = language == .english ? def.primary.uppercased() : def.primary
+        // Apple-style labels: lowercase when shift is off,
+        // uppercase when shift/caps is on.
+        let shown = language == .english
+            ? (shift == .off ? def.primary.lowercased() : def.primary.uppercased())
+            : def.primary
         button.setTitle(shown, for: .normal)
         button.setTitleColor(textColor, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 22)
@@ -381,9 +398,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         button.layer.shadowRadius = 0
         if let secondary = def.secondary {
             // Long-press inserts the secondary symbol on every row.
-            // The small symbol label is shown only where the row
-            // asks for it (A row and Z row); number/Q rows stay clean.
-            if showSecondary {
+            // Small label: A/Z rows, plus U , I " O . P ? on Q row.
+            let qRowSymbol = ["u", "i", "o", "p"].contains(def.primary)
+            if showSecondary || qRowSymbol {
                 let label = UILabel()
                 label.text = secondary
                 label.font = .systemFont(ofSize: 10)
@@ -434,18 +451,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
-    private func showPopup(for button: UIButton, text: String) {
-        popupLabel.text = text
-        popupLabel.backgroundColor = keyColor
-        popupLabel.textColor = textColor
-        let frame = button.convert(button.bounds, to: view)
-        popupLabel.frame = CGRect(x: frame.midX - 28, y: frame.minY - 58, width: 56, height: 54)
-        popupLabel.isHidden = false
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.popupLabel.isHidden = true
-        }
-    }
-
     @objc private func keyTapped(_ sender: KeyButton) {
         if longPressFired { longPressFired = false; return }
         feedback()
@@ -454,7 +459,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             text = text.uppercased()
             if shift == .on { shift = .off; rebuildKeys() }
         }
-        showPopup(for: sender, text: text)
         textDocumentProxy.insertText(text)
         updateSuggestions()
     }
@@ -465,7 +469,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
               let secondary = button.secondary else { return }
         longPressFired = true
         feedback()
-        showPopup(for: button, text: secondary)
         textDocumentProxy.insertText(secondary)
         updateSuggestions()
     }
@@ -508,7 +511,36 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         deleteTimer = nil
     }
 
+    @objc private func spacePanned(_ gesture: UIPanGestureRecognizer) {
+        // Drag on space bar moves the text cursor, like Apple.
+        switch gesture.state {
+        case .began:
+            spaceDragMoved = false
+            spaceCursorConsumed = 0
+        case .changed:
+            let x = gesture.translation(in: gesture.view).x
+            if abs(x) > 10 { spaceDragMoved = true }
+            let steps = Int((x - spaceCursorConsumed) / 8)
+            if steps != 0 {
+                textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
+                spaceCursorConsumed += CGFloat(steps) * 8
+                updateSuggestions()
+            }
+        case .ended, .cancelled, .failed:
+            if spaceDragMoved {
+                suppressNextSpaceTap = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                    self?.suppressNextSpaceTap = false
+                }
+            }
+            spaceDragMoved = false
+        default:
+            break
+        }
+    }
+
     @objc private func spaceTapped() {
+        if suppressNextSpaceTap { suppressNextSpaceTap = false; return }
         feedback()
         // Auto-correct the current word on space (English / supported checker).
         if Shared.autoCorrectEnabled,
@@ -592,6 +624,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         label.font = .systemFont(ofSize: 13, weight: .semibold)
         label.textColor = .secondaryLabel
         label.numberOfLines = 0
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
+        label.setContentHuggingPriority(.required, for: .vertical)
         panelStack.addArrangedSubview(label)
     }
 
@@ -601,6 +635,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.setTitleColor(textColor, for: .normal)
         b.titleLabel?.font = .systemFont(ofSize: 16)
         b.contentHorizontalAlignment = .left
+        b.contentEdgeInsets = UIEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        b.titleLabel?.lineBreakMode = .byTruncatingTail
+        b.setContentCompressionResistancePriority(.required, for: .vertical)
         b.backgroundColor = keyColor
         b.layer.cornerRadius = 8
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
@@ -651,6 +688,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiCollection.dataSource = self
         emojiCollection.delegate = self
         emojiCollection.showsVerticalScrollIndicator = false
+        emojiCollection.contentInsetAdjustmentBehavior = .never
         emojiCollection.register(EmojiCell.self, forCellWithReuseIdentifier: "emoji")
         emojiCollection.register(EmojiHeader.self,
                                  forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
