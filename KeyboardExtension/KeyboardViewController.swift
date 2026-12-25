@@ -6,8 +6,8 @@ final class KeyButton: UIButton {
 }
 
 /// Harit Keyboard: Apple-clean design (always-visible number row,
-/// no small secondary characters on any key, language button in
-/// the bottom row), EN / ગુજરાતી / हिन्दी layouts,
+/// small secondary symbols only on the A and Z rows, language
+/// button in the bottom row), EN / ગુજરાતી / हिन्दी layouts,
 /// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
 final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
@@ -252,8 +252,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
 
         let rows = letterRows()
+        // Small secondary symbols only on the A row and Z row.
+        // Number row and Q row stay clean (no small symbols).
         keysStack.addArrangedSubview(makeRow(rows[0]))
-        keysStack.addArrangedSubview(makeRow(rows[1]))
+        keysStack.addArrangedSubview(makeRow(rows[1], showSecondary: true))
 
         // Third row: shift + letters + backspace.
         // Weighted widths (shift/backspace 1.5 units, letters 1 unit):
@@ -270,7 +272,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         deleteKey.addGestureRecognizer(hold)
         let sideWeight: CGFloat = language == .english ? 1.5 : 1.25
         var items: [(UIView, CGFloat)] = [(shiftKey, sideWeight)]
-        items += rows[2].map { (makeKey($0) as UIView, 1.0) }
+        items += rows[2].map { (makeKey($0, showSecondary: true) as UIView, 1.0) }
         items.append((deleteKey, sideWeight))
         keysStack.addArrangedSubview(makeWeightedRow(items))
 
@@ -335,8 +337,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return row
     }
 
-    private func makeRow(_ defs: [KeyDef]) -> UIStackView {
-        var items: [(UIView, CGFloat)] = defs.map { (makeKey($0) as UIView, 1.0) }
+    private func makeRow(_ defs: [KeyDef], showSecondary: Bool = false) -> UIStackView {
+        var items: [(UIView, CGFloat)] = defs.map { (makeKey($0, showSecondary: showSecondary) as UIView, 1.0) }
         if defs.count == 9 {
             // Centre the 9-key row (a-l) like iOS: half-key spacers.
             items.insert((UIView(), 0.5), at: 0)
@@ -345,7 +347,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return makeWeightedRow(items)
     }
 
-    private func makeKey(_ def: KeyDef) -> KeyButton {
+    private func makeKey(_ def: KeyDef, showSecondary: Bool = false) -> KeyButton {
         let button = KeyButton(type: .custom)
         button.primary = def.primary
         button.secondary = def.secondary
@@ -361,9 +363,23 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         button.layer.shadowOpacity = 0.18
         button.layer.shadowOffset = CGSize(width: 0, height: 1)
         button.layer.shadowRadius = 0
-        if def.secondary != nil {
-            // Clean Apple look: no secondary label shown, but
-            // long-press still inserts the symbol.
+        if let secondary = def.secondary {
+            // Long-press inserts the secondary symbol on every row.
+            // The small symbol label is shown only where the row
+            // asks for it (A row and Z row); number/Q rows stay clean.
+            if showSecondary {
+                let label = UILabel()
+                label.text = secondary
+                label.font = .systemFont(ofSize: 10)
+                label.textColor = .secondaryLabel
+                label.isUserInteractionEnabled = false
+                label.translatesAutoresizingMaskIntoConstraints = false
+                button.addSubview(label)
+                NSLayoutConstraint.activate([
+                    label.topAnchor.constraint(equalTo: button.topAnchor, constant: 2),
+                    label.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4)
+                ])
+            }
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
             hold.minimumPressDuration = 0.35
             button.addGestureRecognizer(hold)
