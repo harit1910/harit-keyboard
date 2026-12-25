@@ -1,0 +1,78 @@
+import Foundation
+import UIKit
+
+/// On-device spell checking with UITextChecker. No network, no AI API.
+/// Focus: correct spelling of the word being typed only —
+/// never next-word prediction.
+enum SpellChecker {
+    private static let checker = UITextChecker()
+    static func checkerAvailable(_ language: String) -> Bool {
+        UITextChecker.availableLanguages.contains { $0.hasPrefix(String(language.prefix(2))) }
+    }
+
+    /// True when the word is spelled correctly (or is not checkable,
+    /// e.g. a number or a single letter).
+    static func isCorrect(_ word: String, language: String = "en_US") -> Bool {
+        guard checkerAvailable(language) else { return true }
+        guard word.count > 1, word.rangeOfCharacter(from: .letters) != nil else { return true }
+        let range = NSRange(location: 0, length: (word as NSString).length)
+        let misspelled = checker.rangeOfMisspelledWord(
+            in: word, range: range, startingAt: 0, wrap: false, language: language)
+        return misspelled.location == NSNotFound
+    }
+
+    /// Correction guesses for a misspelled word, best first,
+    /// with the original capitalisation pattern applied.
+    static func guesses(for word: String, limit: Int = 3, language: String = "en_US") -> [String] {
+        guard word.count > 1, checkerAvailable(language), !isCorrect(word, language: language) else { return [] }
+        let range = NSRange(location: 0, length: (word as NSString).length)
+        let raw = checker.guesses(forWordRange: range, in: word, language: language) ?? []
+        var seen = Set<String>()
+        var result: [String] = []
+        for guess in raw {
+            let cased = applyCase(of: word, to: guess)
+            let key = cased.lowercased()
+            if key != word.lowercased(), !seen.contains(key) {
+                seen.insert(key)
+                result.append(cased)
+            }
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    static func bestCorrection(for word: String, language: String = "en_US") -> String? {
+        guesses(for: word, limit: 1, language: language).first
+    }
+
+    /// Spell-corrects every word in a block of text ("Fix all").
+    /// Capitalised words that look like names are left alone unless
+    /// the checker is confident (a guess exists and differs only in
+    /// spelling, which is exactly what guesses provide).
+    static func correctText(_ text: String, language: String = "en_US") -> String {
+        guard language.hasPrefix("en") else { return text }
+        guard let regex = try? NSRegularExpression(pattern: "[A-Za-z][A-Za-z']*") else { return text }
+        let ns = text as NSString
+        var result = text
+        // Replace from the end so earlier ranges stay valid.
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        for match in matches.reversed() {
+            let word = ns.substring(with: match.range)
+            guard word.count > 1, word != word.uppercased() else { continue }
+            if let fix = bestCorrection(for: word, language: language) {
+                result = (result as NSString).replacingCharacters(in: match.range, with: fix)
+            }
+        }
+        return result
+    }
+
+    private static func applyCase(of original: String, to guess: String) -> String {
+        if original == original.uppercased(), original.count > 1 {
+            return guess.uppercased()
+        }
+        if let first = original.first, first.isUppercase {
+            return guess.prefix(1).uppercased() + guess.dropFirst()
+        }
+        return guess
+    }
+}

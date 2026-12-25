@@ -1,0 +1,805 @@
+import UIKit
+
+final class KeyButton: UIButton {
+    var primary: String = ""
+    var secondary: String?
+}
+
+/// Harit Keyboard: clean design, always-visible number row,
+/// EN / ગુજરાતી / हिन्दी layouts, spell-check-only suggestion bar,
+/// emoji panel, and a clipboard panel (last 20) behind a button.
+final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
+
+    var enableInputClicksWhenVisible: Bool { true }
+
+    // MARK: State
+    private enum ShiftState { case off, on, caps }
+    private enum Panel { case keys, symbols, emoji, clipboard, language }
+    private var shift: ShiftState = .off
+    private var lastShiftTap: Date = .distantPast
+    private var panel: Panel = .keys
+    private var language: KeyboardLanguage = Shared.selectedLanguage
+    private var deleteTimer: Timer?
+    private var pasteboardTimer: Timer?
+    private var longPressFired = false
+
+    // MARK: Views
+    private let rootStack = UIStackView()
+    private let suggestionStack = UIStackView()
+    private var suggestionButtons: [UIButton] = []
+    private let fixAllButton = UIButton(type: .system)
+    private let clipboardButton = UIButton(type: .system)
+    private let keysStack = UIStackView()
+    private let panelScroll = UIScrollView()
+    private let panelStack = UIStackView()
+    private let popupLabel = UILabel()
+
+    // MARK: Colours (light / dark from settings or system)
+    private var isDark: Bool {
+        switch Shared.defaults.string(forKey: Shared.Key.theme) ?? "auto" {
+        case "dark": return true
+        case "light": return false
+        default: return traitCollection.userInterfaceStyle == .dark
+        }
+    }
+    private var bgColor: UIColor { isDark ? UIColor(white: 0.12, alpha: 1) : UIColor(white: 0.82, alpha: 1) }
+    private var keyColor: UIColor { isDark ? UIColor(white: 0.28, alpha: 1) : .white }
+    private var specialKeyColor: UIColor { isDark ? UIColor(white: 0.20, alpha: 1) : UIColor(white: 0.68, alpha: 1) }
+    private var textColor: UIColor { isDark ? .white : .black }
+    private var accent: UIColor { .systemBlue }
+
+    // MARK: Lifecycle
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        Shared.registerDefaults()
+        if !Shared.enabledLanguages.contains(language) { language = .english }
+        buildInterface()
+        rebuildKeys()
+        updateSuggestions()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        language = Shared.selectedLanguage
+        if !Shared.enabledLanguages.contains(language) { language = .english }
+        checkPasteboard()
+        pasteboardTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.checkPasteboard()
+        }
+        rebuildKeys()
+        updateSuggestions()
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        pasteboardTimer?.invalidate()
+        pasteboardTimer = nil
+        stopDeleteTimer()
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        rebuildKeys()
+    }
+
+    override func textDidChange(_ textInput: UITextInput?) {
+        super.textDidChange(textInput)
+        updateSuggestions()
+    }
+
+    // MARK: Interface construction
+
+    private func buildInterface() {
+        view.backgroundColor = bgColor
+
+        rootStack.axis = .vertical
+        rootStack.spacing = 6
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(rootStack)
+        NSLayoutConstraint.activate([
+            rootStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 4),
+            rootStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -4),
+            rootStack.topAnchor.constraint(equalTo: view.topAnchor, constant: 4),
+            rootStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4)
+        ])
+
+        // Suggestion bar: 3 spelling slots + Fix all + clipboard button.
+        suggestionStack.axis = .horizontal
+        suggestionStack.spacing = 4
+        suggestionStack.distribution = .fill
+        for i in 0..<3 {
+            let b = UIButton(type: .system)
+            b.tag = i
+            b.titleLabel?.font = .systemFont(ofSize: 16)
+            b.titleLabel?.lineBreakMode = .byTruncatingTail
+            b.setTitleColor(textColor, for: .normal)
+            b.addTarget(self, action: #selector(suggestionTapped(_:)), for: .touchUpInside)
+            suggestionButtons.append(b)
+            suggestionStack.addArrangedSubview(b)
+            b.widthAnchor.constraint(equalTo: suggestionButtons[0].widthAnchor).isActive = (i > 0)
+        }
+        fixAllButton.setTitle("Fix all", for: .normal)
+        fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        fixAllButton.setTitleColor(accent, for: .normal)
+        fixAllButton.addTarget(self, action: #selector(fixAllTapped), for: .touchUpInside)
+        suggestionStack.addArrangedSubview(fixAllButton)
+
+        clipboardButton.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
+        clipboardButton.tintColor = accent
+        clipboardButton.accessibilityLabel = "Clipboard, last 20 copies"
+        clipboardButton.addTarget(self, action: #selector(clipboardTapped), for: .touchUpInside)
+        clipboardButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        suggestionStack.addArrangedSubview(clipboardButton)
+        suggestionStack.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        rootStack.addArrangedSubview(suggestionStack)
+
+        keysStack.axis = .vertical
+        keysStack.spacing = 8
+        rootStack.addArrangedSubview(keysStack)
+
+        panelScroll.isHidden = true
+        panelStack.axis = .vertical
+        panelStack.spacing = 8
+        panelStack.translatesAutoresizingMaskIntoConstraints = false
+        panelScroll.addSubview(panelStack)
+        NSLayoutConstraint.activate([
+            panelStack.leadingAnchor.constraint(equalTo: panelScroll.leadingAnchor),
+            panelStack.trailingAnchor.constraint(equalTo: panelScroll.trailingAnchor),
+            panelStack.topAnchor.constraint(equalTo: panelScroll.topAnchor),
+            panelStack.bottomAnchor.constraint(equalTo: panelScroll.bottomAnchor),
+            panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor)
+        ])
+        rootStack.addArrangedSubview(panelScroll)
+        panelScroll.heightAnchor.constraint(equalToConstant: 216).isActive = true
+
+        popupLabel.isHidden = true
+        popupLabel.textAlignment = .center
+        popupLabel.font = .systemFont(ofSize: 28, weight: .semibold)
+        popupLabel.backgroundColor = keyColor
+        popupLabel.textColor = textColor
+        popupLabel.layer.cornerRadius = 10
+        popupLabel.layer.masksToBounds = true
+        view.addSubview(popupLabel)
+    }
+
+    // MARK: Layouts
+
+    private typealias KeyDef = (primary: String, secondary: String?)
+
+    private var numberRow: [KeyDef] {
+        zip(Array("1234567890"), Array("!@#$%^&*()")).map { pair in (primary: String(pair.0), secondary: String(pair.1) as String?) }
+    }
+
+    private func letterRows() -> [[KeyDef]] {
+        switch language {
+        case .english:
+            let rows: [[(String, String)]] = [
+                Array(zip(Array("qwertyuiop"), Array("1234567890"))).map { pair in (String(pair.0), String(pair.1)) },
+                Array(zip(Array("asdfghjkl"), Array("!@#$%&*()"))).map { pair in (String(pair.0), String(pair.1)) },
+                Array(zip(Array("zxcvbnm"), Array("-_+=:;'"))).map { pair in (String(pair.0), String(pair.1)) }
+            ]
+            return rows.map { $0.map { (primary: $0.0, secondary: $0.1 as String?) } }
+        case .gujarati:
+            return [
+                ["ક","ખ","ગ","ઘ","ઙ","ચ","છ","જ","ઝ","ઞ"],
+                ["ટ","ઠ","ડ","ઢ","ણ","ત","થ","દ","ધ","ન"],
+                ["પ","ફ","બ","ભ","મ","ય","ર","લ","વ","શ"]
+            ].map { $0.map { (primary: $0, secondary: nil) } }
+        case .hindi:
+            return [
+                ["क","ख","ग","घ","ङ","च","छ","ज","झ","ञ"],
+                ["ट","ठ","ड","ढ","ण","त","थ","द","ध","न"],
+                ["प","फ","ब","भ","म","य","र","ल","व","श"]
+            ].map { $0.map { (primary: $0, secondary: nil) } }
+        }
+    }
+
+    private func symbolRows() -> [[String]] {
+        switch language {
+        case .english:
+            return [
+                ["-","/",":",";","(",")","$","&","@","\""],
+                [".",",","?","!","'","#","%","*","+","="],
+                ["_","\\","|","~","<",">","€","£","¥","•"]
+            ]
+        case .gujarati:
+            return [
+                ["અ","આ","ઇ","ઈ","ઉ","ઊ","એ","ઐ","ઓ","ઔ"],
+                ["ા","િ","ી","ુ","ૂ","ે","ૈ","ો","ૌ","્"],
+                ["ષ","સ","હ","ળ","ં","ઃ","ઁ","ૐ",".","?"]
+            ]
+        case .hindi:
+            return [
+                ["अ","आ","इ","ई","उ","ऊ","ए","ऐ","ओ","औ"],
+                ["ा","ि","ी","ु","ू","े","ै","ो","ौ","्"],
+                ["ष","स","ह","क्ष","त्र","ज्ञ","ं","ः","।","?"]
+            ]
+        }
+    }
+
+    private func rebuildKeys() {
+        view.backgroundColor = bgColor
+        keysStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
+
+        keysStack.addArrangedSubview(makeRow(numberRow))
+
+        if panel == .symbols {
+            for row in symbolRows() {
+                keysStack.addArrangedSubview(makeRow(row.map { (primary: $0, secondary: nil) }))
+            }
+            keysStack.addArrangedSubview(bottomRow(symbolsActive: true))
+            return
+        }
+
+        let rows = letterRows()
+        keysStack.addArrangedSubview(makeRow(rows[0]))
+        keysStack.addArrangedSubview(makeRow(rows[1]))
+
+        // Third row: shift + letters + backspace
+        let third = UIStackView()
+        third.axis = .horizontal
+        third.spacing = 6
+        third.distribution = .fill
+        let shiftKey = makeSpecialKey(
+            title: nil,
+            systemImage: shift == .caps ? "capslock.fill" : (shift == .on ? "shift.fill" : "shift"),
+            action: #selector(shiftTapped))
+        shiftKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        third.addArrangedSubview(shiftKey)
+        for def in rows[2] {
+            third.addArrangedSubview(makeKey(def))
+        }
+        let deleteKey = makeSpecialKey(title: nil, systemImage: "delete.left",
+                                       action: #selector(deleteTapped))
+        deleteKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
+        hold.minimumPressDuration = 0.4
+        deleteKey.addGestureRecognizer(hold)
+        third.addArrangedSubview(deleteKey)
+        third.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        keysStack.addArrangedSubview(third)
+
+        keysStack.addArrangedSubview(bottomRow(symbolsActive: false))
+    }
+
+    private func bottomRow(symbolsActive: Bool) -> UIStackView {
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fill
+
+        let symbolsKey = makeSpecialKey(title: symbolsActive ? "ABC" : "123", systemImage: nil,
+                                        action: #selector(symbolsTapped))
+        symbolsKey.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        row.addArrangedSubview(symbolsKey)
+
+        let emojiKey = makeSpecialKey(title: "😊", systemImage: nil, action: #selector(emojiTapped))
+        emojiKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        row.addArrangedSubview(emojiKey)
+
+        // Language key: tap cycles EN / ગુ / हि, long-press opens picker.
+        let langKey = makeSpecialKey(title: language.shortLabel, systemImage: nil,
+                                     action: #selector(languageTapped))
+        langKey.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        langKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        let langHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
+        langHold.minimumPressDuration = 0.45
+        langKey.addGestureRecognizer(langHold)
+        row.addArrangedSubview(langKey)
+
+        // Globe: system keyboard switch (advanceToNextInputMode).
+        let globeKey = makeSpecialKey(title: nil, systemImage: "globe",
+                                      action: #selector(globeTapped))
+        globeKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        row.addArrangedSubview(globeKey)
+
+        row.addArrangedSubview(makeKey((primary: ",", secondary: nil)))
+
+        let space = makeSpecialKey(title: "space", systemImage: nil, action: #selector(spaceTapped))
+        space.backgroundColor = keyColor
+        space.setTitleColor(textColor, for: .normal)
+        space.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        row.addArrangedSubview(space)
+
+        row.addArrangedSubview(makeKey((primary: ".", secondary: nil)))
+
+        let returnKey = makeSpecialKey(title: "return", systemImage: nil,
+                                       action: #selector(returnTapped))
+        returnKey.backgroundColor = accent
+        returnKey.setTitleColor(.white, for: .normal)
+        returnKey.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        row.addArrangedSubview(returnKey)
+
+        row.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        return row
+    }
+
+    private func makeRow(_ defs: [KeyDef]) -> UIStackView {
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fillEqually
+        for def in defs { row.addArrangedSubview(makeKey(def)) }
+        row.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        return row
+    }
+
+    private func makeKey(_ def: KeyDef) -> KeyButton {
+        let button = KeyButton(type: .custom)
+        button.primary = def.primary
+        button.secondary = def.secondary
+        let shown = (language == .english && shift != .off)
+            ? def.primary.uppercased() : def.primary
+        button.setTitle(shown, for: .normal)
+        button.setTitleColor(textColor, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 20)
+        button.backgroundColor = keyColor
+        button.layer.cornerRadius = 8
+        button.layer.shadowColor = UIColor.black.cgColor
+        button.layer.shadowOpacity = 0.18
+        button.layer.shadowOffset = CGSize(width: 0, height: 1)
+        button.layer.shadowRadius = 0
+        if let secondary = def.secondary {
+            let hint = UILabel()
+            hint.text = secondary
+            hint.font = .systemFont(ofSize: 9)
+            hint.textColor = .secondaryLabel
+            hint.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview(hint)
+            NSLayoutConstraint.activate([
+                hint.topAnchor.constraint(equalTo: button.topAnchor, constant: 2),
+                hint.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4)
+            ])
+            let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
+            hold.minimumPressDuration = 0.35
+            button.addGestureRecognizer(hold)
+        }
+        button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
+        return button
+    }
+
+    private func makeSpecialKey(title: String?, systemImage: String?, action: Selector) -> UIButton {
+        let button = UIButton(type: .custom)
+        if let title { button.setTitle(title, for: .normal) }
+        if let systemImage {
+            button.setImage(UIImage(systemName: systemImage), for: .normal)
+            button.tintColor = textColor
+        }
+        button.setTitleColor(textColor, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 16)
+        button.backgroundColor = specialKeyColor
+        button.layer.cornerRadius = 8
+        button.addTarget(self, action: action, for: .touchUpInside)
+        return button
+    }
+
+    // MARK: - Key actions
+
+    private func feedback() {
+        if Shared.defaults.bool(forKey: Shared.Key.haptics) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        if Shared.defaults.bool(forKey: Shared.Key.keySound) {
+            UIDevice.current.playInputClick()
+        }
+    }
+
+    private func showPopup(for button: UIButton, text: String) {
+        popupLabel.text = text
+        popupLabel.backgroundColor = keyColor
+        popupLabel.textColor = textColor
+        let frame = button.convert(button.bounds, to: view)
+        popupLabel.frame = CGRect(x: frame.midX - 28, y: frame.minY - 58, width: 56, height: 54)
+        popupLabel.isHidden = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.popupLabel.isHidden = true
+        }
+    }
+
+    @objc private func keyTapped(_ sender: KeyButton) {
+        if longPressFired { longPressFired = false; return }
+        feedback()
+        var text = sender.primary
+        if language == .english, shift != .off {
+            text = text.uppercased()
+            if shift == .on { shift = .off; rebuildKeys() }
+        }
+        showPopup(for: sender, text: text)
+        textDocumentProxy.insertText(text)
+        updateSuggestions()
+    }
+
+    @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began,
+              let button = gesture.view as? KeyButton,
+              let secondary = button.secondary else { return }
+        longPressFired = true
+        feedback()
+        showPopup(for: button, text: secondary)
+        textDocumentProxy.insertText(secondary)
+        updateSuggestions()
+    }
+
+    @objc private func shiftTapped() {
+        feedback()
+        let now = Date()
+        if now.timeIntervalSince(lastShiftTap) < 0.35 {
+            shift = .caps
+        } else {
+            shift = (shift == .off) ? .on : .off
+        }
+        lastShiftTap = now
+        rebuildKeys()
+    }
+
+    @objc private func deleteTapped() {
+        feedback()
+        textDocumentProxy.deleteBackward()
+        updateSuggestions()
+    }
+
+    @objc private func deleteHeld(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            stopDeleteTimer()
+            deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                self?.textDocumentProxy.deleteBackward()
+                self?.updateSuggestions()
+            }
+        case .ended, .cancelled, .failed:
+            stopDeleteTimer()
+        default:
+            break
+        }
+    }
+
+    private func stopDeleteTimer() {
+        deleteTimer?.invalidate()
+        deleteTimer = nil
+    }
+
+    @objc private func spaceTapped() {
+        feedback()
+        // Auto-correct the current word on space (English / supported checker).
+        if Shared.defaults.bool(forKey: Shared.Key.autoCorrect),
+           let ctx = currentWordContext(), !ctx.isPrevious,
+           let fix = correction(for: ctx.word) {
+            replaceWord(ctx, with: fix)
+        }
+        textDocumentProxy.insertText(" ")
+        updateSuggestions()
+    }
+
+    @objc private func returnTapped() {
+        feedback()
+        textDocumentProxy.insertText("\n")
+        updateSuggestions()
+    }
+
+    @objc private func symbolsTapped() {
+        feedback()
+        panel = (panel == .symbols) ? .keys : .symbols
+        showPanel(panel)
+        rebuildKeys()
+    }
+
+    @objc private func globeTapped() {
+        feedback()
+        advanceToNextInputMode()
+    }
+
+    // MARK: Language switching
+
+    @objc private func languageTapped() {
+        feedback()
+        let enabled = Shared.enabledLanguages
+        guard enabled.count > 1,
+              let idx = enabled.firstIndex(of: language) else { return }
+        setLanguage(enabled[(idx + 1) % enabled.count])
+    }
+
+    @objc private func languageHeld(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        feedback()
+        panel = .language
+        buildLanguagePanel()
+        showPanel(.language)
+    }
+
+    private func setLanguage(_ newLanguage: KeyboardLanguage) {
+        language = newLanguage
+        Shared.selectedLanguage = newLanguage
+        shift = .off
+        panel = .keys
+        showPanel(.keys)
+        rebuildKeys()
+        updateSuggestions()
+    }
+
+    private func buildLanguagePanel() {
+        clearPanel()
+        addPanelTitle("Keyboard language")
+        for lang in Shared.enabledLanguages {
+            let b = panelButton(title: (lang == language ? "✓  " : "     ") + lang.displayName)
+            b.addAction(UIAction { [weak self] _ in self?.setLanguage(lang) }, for: .touchUpInside)
+            panelStack.addArrangedSubview(b)
+        }
+        addPanelTitle("Tip: globe key switches to other iPhone keyboards. Enable/disable languages in the Harit Keyboard app → Settings.")
+    }
+
+    // MARK: - Panels (emoji / clipboard / language)
+
+    private func showPanel(_ newPanel: Panel) {
+        panel = newPanel
+        let showKeys = (newPanel == .keys || newPanel == .symbols)
+        keysStack.isHidden = !showKeys
+        panelScroll.isHidden = showKeys
+    }
+
+    private func clearPanel() {
+        panelStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+    }
+
+    private func addPanelTitle(_ text: String) {
+        let label = UILabel()
+        label.text = text
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.textColor = .secondaryLabel
+        label.numberOfLines = 0
+        panelStack.addArrangedSubview(label)
+    }
+
+    private func panelButton(title: String) -> UIButton {
+        let b = UIButton(type: .system)
+        b.setTitle(title, for: .normal)
+        b.setTitleColor(textColor, for: .normal)
+        b.titleLabel?.font = .systemFont(ofSize: 16)
+        b.contentHorizontalAlignment = .left
+        b.backgroundColor = keyColor
+        b.layer.cornerRadius = 8
+        b.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        return b
+    }
+
+    @objc private func emojiTapped() {
+        feedback()
+        if panel == .emoji {
+            showPanel(.keys); rebuildKeys(); return
+        }
+        buildEmojiPanel()
+        showPanel(.emoji)
+    }
+
+    private func buildEmojiPanel() {
+        clearPanel()
+        let categories: [(String, [String])] = [
+            ("Recent", recentEmojis()),
+            ("Smileys", ["😀","😁","😂","🤣","😊","😍","😘","😎","🤔","😴","🥳","😢","😭","😡","🙏","👍","👎","👏","🙌","💪"]),
+            ("Hearts", ["❤️","🧡","💛","💚","💙","💜","🖤","🤍","💕","💖","✨","⭐","🔥","🎉","🎂","🌸","🌹","🍀"]),
+            ("Food & Chai", ["☕","🍵","🍔","🍕","🍟","🌮","🍦","🍫","🍎","🍌","🥭","🍇"]),
+            ("Festival & Family", ["🪔","🎄","🎅","👶","👨‍👩‍👧","💄","👰","🤵","💍","🏏","⚽","🚗","✈️","🏠","📱","💰"])
+        ]
+        for (name, emojis) in categories where !emojis.isEmpty {
+            addPanelTitle(name)
+            var index = 0
+            while index < emojis.count {
+                let row = UIStackView()
+                row.axis = .horizontal
+                row.distribution = .fillEqually
+                row.spacing = 4
+                for emoji in emojis[index..<min(index + 8, emojis.count)] {
+                    let b = UIButton(type: .system)
+                    b.setTitle(emoji, for: .normal)
+                    b.titleLabel?.font = .systemFont(ofSize: 28)
+                    b.heightAnchor.constraint(equalToConstant: 44).isActive = true
+                    b.addAction(UIAction { [weak self] _ in
+                        self?.feedback()
+                        self?.textDocumentProxy.insertText(emoji)
+                        self?.rememberEmoji(emoji)
+                    }, for: .touchUpInside)
+                    row.addArrangedSubview(b)
+                }
+                panelStack.addArrangedSubview(row)
+                index += 8
+            }
+        }
+        let back = panelButton(title: "←  Back to keyboard")
+        back.addAction(UIAction { [weak self] _ in
+            self?.showPanel(.keys); self?.rebuildKeys()
+        }, for: .touchUpInside)
+        panelStack.addArrangedSubview(back)
+    }
+
+    private func recentEmojis() -> [String] {
+        Shared.defaults.stringArray(forKey: Shared.Key.recentEmojis) ?? []
+    }
+
+    private func rememberEmoji(_ emoji: String) {
+        var recents = recentEmojis().filter { $0 != emoji }
+        recents.insert(emoji, at: 0)
+        Shared.defaults.set(Array(recents.prefix(24)), forKey: Shared.Key.recentEmojis)
+    }
+
+    // MARK: Clipboard
+
+    @objc private func clipboardTapped() {
+        feedback()
+        if panel == .clipboard {
+            showPanel(.keys); rebuildKeys(); return
+        }
+        checkPasteboard()
+        buildClipboardPanel()
+        showPanel(.clipboard)
+    }
+
+    private func buildClipboardPanel() {
+        clearPanel()
+        let items = ClipboardStore.load()
+        addPanelTitle("Clipboard — last \(ClipboardStore.maxItems) copies (tap to paste)")
+        if items.isEmpty {
+            addPanelTitle("Nothing copied yet. Copy text in any app, then open this panel. Allow Full Access for clipboard history to work.")
+        }
+        for item in items {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 6
+            let paste = panelButton(title: (item.pinned ? "📌 " : "") + item.text)
+            paste.titleLabel?.lineBreakMode = .byTruncatingTail
+            paste.addAction(UIAction { [weak self] _ in
+                self?.feedback()
+                self?.textDocumentProxy.insertText(item.text)
+                self?.showPanel(.keys)
+                self?.rebuildKeys()
+                self?.updateSuggestions()
+            }, for: .touchUpInside)
+            row.addArrangedSubview(paste)
+
+            let pin = UIButton(type: .system)
+            pin.setImage(UIImage(systemName: item.pinned ? "pin.slash" : "pin"), for: .normal)
+            pin.tintColor = .systemOrange
+            pin.widthAnchor.constraint(equalToConstant: 40).isActive = true
+            pin.addAction(UIAction { [weak self] _ in
+                _ = ClipboardStore.togglePin(id: item.id)
+                self?.buildClipboardPanel()
+            }, for: .touchUpInside)
+            row.addArrangedSubview(pin)
+
+            let del = UIButton(type: .system)
+            del.setImage(UIImage(systemName: "trash"), for: .normal)
+            del.tintColor = .systemRed
+            del.widthAnchor.constraint(equalToConstant: 40).isActive = true
+            del.addAction(UIAction { [weak self] _ in
+                _ = ClipboardStore.delete(id: item.id)
+                self?.buildClipboardPanel()
+            }, for: .touchUpInside)
+            row.addArrangedSubview(del)
+
+            panelStack.addArrangedSubview(row)
+        }
+        let back = panelButton(title: "←  Back to keyboard")
+        back.addAction(UIAction { [weak self] _ in
+            self?.showPanel(.keys); self?.rebuildKeys()
+        }, for: .touchUpInside)
+        panelStack.addArrangedSubview(back)
+    }
+
+    /// Picks up newly copied text. Reading the pasteboard from a
+    /// keyboard requires Full Access; without it this simply does
+    /// nothing (string is nil).
+    private func checkPasteboard() {
+        let pasteboard = UIPasteboard.general
+        let count = pasteboard.changeCount
+        let last = Shared.defaults.integer(forKey: Shared.Key.lastPasteboardChangeCount)
+        guard count != last else { return }
+        Shared.defaults.set(count, forKey: Shared.Key.lastPasteboardChangeCount)
+        if let text = pasteboard.string, !text.isEmpty {
+            ClipboardStore.add(text)
+            if panel == .clipboard { buildClipboardPanel() }
+        }
+    }
+
+    // MARK: - Spell check (corrections only, no next-word prediction)
+
+    private struct WordContext {
+        let word: String
+        let isPrevious: Bool   // word already followed by space(s)
+        let trailingSpaces: Int
+    }
+
+    private func currentWordContext() -> WordContext? {
+        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else { return nil }
+        let trailing = before.reversed().prefix { $0 == " " }.count
+        let trimmed = String(before.dropLast(trailing))
+        guard let last = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).last else { return nil }
+        let word = String(last).trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        guard !word.isEmpty else { return nil }
+        return WordContext(word: word, isPrevious: trailing > 0, trailingSpaces: trailing)
+    }
+
+    private func correction(for word: String) -> String? {
+        guard let checker = language.checkerLanguage,
+              SpellChecker.checkerAvailable(checker) else { return nil }
+        return SpellChecker.bestCorrection(for: word, language: checker)
+    }
+
+    private func replaceWord(_ ctx: WordContext, with replacement: String) {
+        let deleteCount = ctx.word.count + ctx.trailingSpaces
+        for _ in 0..<deleteCount { textDocumentProxy.deleteBackward() }
+        textDocumentProxy.insertText(replacement)
+        if ctx.isPrevious {
+            textDocumentProxy.insertText(String(repeating: " ", count: ctx.trailingSpaces))
+        }
+    }
+
+    private func updateSuggestions() {
+        // Default: empty bar (never next-word suggestions).
+        for b in suggestionButtons {
+            b.setTitle(nil, for: .normal)
+            b.isEnabled = false
+            b.backgroundColor = .clear
+        }
+        fixAllButton.isHidden = (language != .english)
+
+        guard let checker = language.checkerLanguage,
+              SpellChecker.checkerAvailable(checker),
+              let ctx = currentWordContext() else { return }
+
+        if SpellChecker.isCorrect(ctx.word, language: checker) {
+            // Already correct: show a checkmark, nothing to tap.
+            if !ctx.isPrevious {
+                suggestionButtons[1].setTitle("✓ \(ctx.word)", for: .normal)
+                suggestionButtons[1].setTitleColor(.secondaryLabel, for: .normal)
+            }
+            return
+        }
+
+        let guesses = SpellChecker.guesses(for: ctx.word, limit: 3, language: checker)
+        guard !guesses.isEmpty else { return }
+        // Centre slot = best correction (highlighted); sides = alternatives.
+        let slots: [(Int, String)] = guesses.count == 1
+            ? [(1, guesses[0])]
+            : [(0, guesses.count > 1 ? guesses[1] : ""), (1, guesses[0]),
+               (2, guesses.count > 2 ? guesses[2] : "")]
+        for (slot, title) in slots where !title.isEmpty {
+            let b = suggestionButtons[slot]
+            b.setTitle(title, for: .normal)
+            b.isEnabled = true
+            if slot == 1 {
+                b.setTitleColor(.white, for: .normal)
+                b.backgroundColor = accent
+                b.layer.cornerRadius = 8
+                b.layer.masksToBounds = true
+            } else {
+                b.setTitleColor(textColor, for: .normal)
+            }
+        }
+        // Stash guesses for tap handling via accessibility labels.
+        for (slot, title) in slots {
+            suggestionButtons[slot].accessibilityLabel = title
+        }
+    }
+
+    @objc private func suggestionTapped(_ sender: UIButton) {
+        guard let replacement = sender.accessibilityLabel, !replacement.isEmpty,
+              let ctx = currentWordContext() else { return }
+        feedback()
+        replaceWord(ctx, with: replacement)
+        updateSuggestions()
+    }
+
+    @objc private func fixAllTapped() {
+        feedback()
+        let before = textDocumentProxy.documentContextBeforeInput ?? ""
+        let after = textDocumentProxy.documentContextAfterInput ?? ""
+        guard !before.isEmpty || !after.isEmpty else { return }
+        let corrected = SpellChecker.correctText(before + after, language: "en_US")
+        for _ in 0..<before.count { textDocumentProxy.deleteBackward() }
+        textDocumentProxy.insertText(corrected)
+        if !after.isEmpty {
+            textDocumentProxy.adjustTextPosition(byCharacterOffset: -after.count)
+        }
+        updateSuggestions()
+    }
+}

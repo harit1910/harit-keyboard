@@ -1,0 +1,91 @@
+name: HaritKeyboard
+options:
+  bundleIdPrefix: com.harit
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "15.0"
+  generateEmptyDirectories: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_STYLE: Manual
+    DEVELOPMENT_TEAM: ""
+
+targets:
+  HaritKeyboard:
+    type: application
+    platform: iOS
+    sources:
+      - HaritKeyboard
+      - Shared
+    dependencies:
+      - target: KeyboardExtension
+        embed: true
+    info:
+      path: HaritKeyboard/Info.plist
+      properties:
+        CFBundleDisplayName: Harit Keyboard
+        UILaunchStoryboardName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        UIRequiresFullScreen: false
+    entitlements:
+      path: HaritKeyboard/HaritKeyboard.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.harit.keyboard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.harit.keyboard
+        INFOPLIST_FILE: HaritKeyboard/Info.plist
+        CODE_SIGN_ENTITLEMENTS: HaritKeyboard/HaritKeyboard.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+
+  KeyboardExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - KeyboardExtension
+      - Shared
+    info:
+      path: KeyboardExtension/Info.plist
+      properties:
+        CFBundleDisplayName: Harit Keyboard
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.keyboard-service
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
+          NSExtensionAttributes:
+            IsASCIICapable: false
+            PrefersRightToLeft: false
+            PrimaryLanguage: en-US
+            RequestsOpenAccess: true
+    entitlements:
+      path: KeyboardExtension/KeyboardExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.harit.keyboard
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.harit.keyboard.extension
+        INFOPLIST_FILE: KeyboardExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: KeyboardExtension/KeyboardExtension.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        SKIP_INSTALL: YES
+
+schemes:
+  HaritKeyboard:
+    build:
+      targets:
+        HaritKeyboard: all
+        KeyboardExtension: all
+    run:
+      config: Debug
+    archive:
+      config: Release
