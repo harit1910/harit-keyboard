@@ -2,18 +2,18 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
-    @AppStorage(Shared.Key.theme, store: UserDefaults(suiteName: Shared.appGroup))
+    @AppStorage(Shared.Key.theme, store: Shared.defaults)
     private var theme: String = "auto"
-    @AppStorage(Shared.Key.autoCorrect, store: UserDefaults(suiteName: Shared.appGroup))
-    private var autoCorrect: Bool = true
-    @AppStorage(Shared.Key.haptics, store: UserDefaults(suiteName: Shared.appGroup))
-    private var haptics: Bool = true
-    @AppStorage(Shared.Key.keySound, store: UserDefaults(suiteName: Shared.appGroup))
-    private var keySound: Bool = false
+    // Written through Shared.setBool (shared suite + timestamp) so the
+    // keyboard extension picks changes up even if the signer rewrote
+    // the App Group ID. @AppStorage alone was not reaching it.
+    @State private var autoCorrect: Bool = Shared.autoCorrectEnabled
+    @State private var haptics: Bool = Shared.hapticsEnabled
+    @State private var keySound: Bool = Shared.keySoundEnabled
 
-    @AppStorage("settings.language.gu.enabled", store: UserDefaults(suiteName: Shared.appGroup))
+    @AppStorage("settings.language.gu.enabled", store: Shared.defaults)
     private var gujaratiEnabled: Bool = true
-    @AppStorage("settings.language.hi.enabled", store: UserDefaults(suiteName: Shared.appGroup))
+    @AppStorage("settings.language.hi.enabled", store: Shared.defaults)
     private var hindiEnabled: Bool = true
 
     @State private var items: [ClipboardItem] = []
@@ -149,16 +149,26 @@ struct ContentView: View {
                 }
                 Section("Typing") {
                     Toggle("Auto-correct on space", isOn: $autoCorrect)
+                        .onChange(of: autoCorrect) { Shared.setBool($0, forKey: Shared.Key.autoCorrect) }
                     Toggle("Haptic feedback", isOn: $haptics)
+                        .onChange(of: haptics) { Shared.setBool($0, forKey: Shared.Key.haptics) }
                     Toggle("Key click sound", isOn: $keySound)
+                        .onChange(of: keySound) { Shared.setBool($0, forKey: Shared.Key.keySound) }
                 }
                 Section {
-                    Text("Settings are shared with the keyboard through the App Group. If a change does not apply, close and reopen the keyboard.")
+                    Text(Shared.appGroupAvailable
+                        ? "Settings are shared with the keyboard. You can also change them inside the keyboard with the gear button."
+                        : "This install's signer removed the shared App Group, so app settings cannot reach the keyboard. Change auto-correct / haptics inside the keyboard instead: tap the gear button at the top-right of the keyboard.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Settings")
+            .onAppear {
+                autoCorrect = Shared.autoCorrectEnabled
+                haptics = Shared.hapticsEnabled
+                keySound = Shared.keySoundEnabled
+            }
         }
     }
 }

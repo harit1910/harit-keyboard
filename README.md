@@ -113,10 +113,14 @@ App Group `group.com.harit.keyboard`. Minimum iOS 16.
 
 ## Notes / known risks
 
-- App Groups on a free Apple ID: SideStore/AltStore-style signing usually
-  preserves the App Group, which is how the app and keyboard share clipboard
-  and settings. If a signer strips it, the keyboard still works and keeps its
-  own clipboard/settings; only sharing with the main app is affected.
+- App Groups on a free Apple ID: SideStore/AltStore-style signing may
+  rewrite bundle/App Group IDs (appending the team ID) or strip the App
+  Group, which is how the app and keyboard share clipboard and settings.
+  The code probes for the rewritten group ID automatically. If sharing is
+  still unavailable on your install, app Settings cannot reach the
+  keyboard — use the **gear button at the top-right of the keyboard**
+  instead: auto-correct, haptics and key sound toggles there apply
+  immediately and are remembered by the keyboard itself.
 - Custom keyboards cannot use the dictation microphone, and iOS switches to
   the system keyboard for password fields. This is an Apple rule for all
   third-party keyboards.

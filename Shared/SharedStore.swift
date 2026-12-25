@@ -4,12 +4,75 @@ import Foundation
 enum Shared {
     static let appGroup = "group.com.harit.keyboard"
 
+    /// Sideload signers (SideStore/AltStore with a free Apple ID) often
+    /// REWRITE bundle IDs and App Group IDs (appending the team ID), so
+    /// the hardcoded group may not exist on the installed app. Writing to
+    /// a suite the process is not entitled to silently goes nowhere the
+    /// other process can see — that is why app Settings toggles did not
+    /// reach the keyboard. So: probe candidate group IDs derived from the
+    /// (possibly rewritten) bundle ID and use the first one iOS actually
+    /// gives us a container for.
+    static var resolvedAppGroup: String? {
+        let bundleID = Bundle.main.bundleIdentifier ?? "com.harit.keyboard"
+        let base = bundleID.hasSuffix(".extension")
+            ? String(bundleID.dropLast(".extension".count)) : bundleID
+        var candidates = [appGroup, "group." + base]
+        // Signer may append the team ID to the group instead of the bundle.
+        candidates.append(appGroup + "." + (base.split(separator: ".").last.map(String.init) ?? ""))
+        var seen = Set<String>()
+        for candidate in candidates where seen.insert(candidate).inserted {
+            if FileManager.default.containerURL(
+                forSecurityApplicationGroupIdentifier: candidate) != nil {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    static var appGroupAvailable: Bool { resolvedAppGroup != nil }
+
     /// App Group defaults when the entitlement survives signing;
     /// falls back to the process's own defaults so nothing crashes
     /// if a sideload signer strips the App Group.
     static var defaults: UserDefaults {
-        UserDefaults(suiteName: appGroup) ?? .standard
+        if let group = resolvedAppGroup,
+           let suite = UserDefaults(suiteName: group) {
+            return suite
+        }
+        return .standard
     }
+
+    // MARK: Settings (fresh read, newest write wins)
+    //
+    // Every setting is written to BOTH the shared suite and this
+    // process's standard defaults, with a timestamp. Reading picks the
+    // newest of the two. If the App Group works, app and keyboard see
+    // each other's changes. If the signer broke the App Group, the
+    // keyboard's own in-keyboard settings (gear button) still work,
+    // because the extension reads its local copy.
+
+    static func setBool(_ value: Bool, forKey key: String) {
+        let now = Date().timeIntervalSince1970
+        for store in [defaults, UserDefaults.standard] {
+            store.set(value, forKey: key)
+            store.set(now, forKey: key + ".changedAt")
+            store.synchronize()
+        }
+    }
+
+    static func bool(forKey key: String, default defaultValue: Bool) -> Bool {
+        var best: (value: Bool, at: Double)?
+        for store in [defaults, UserDefaults.standard] {
+            guard let value = store.object(forKey: key) as? Bool else { continue }
+            let at = store.double(forKey: key + ".changedAt")
+            if best == nil || at >= best!.at { best = (value, at) }
+        }
+        return best?.value ?? defaultValue
+    }
+
+    static var autoCorrectEnabled: Bool { bool(forKey: Key.autoCorrect, default: true) }
+    static var hapticsEnabled: Bool { bool(forKey: Key.haptics, default: true) }
+    static var keySoundEnabled: Bool { bool(forKey: Key.keySound, default: false) }
 
     enum Key {
         static let clipboardItems = "clipboard.items.v1"

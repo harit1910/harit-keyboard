@@ -14,7 +14,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     // MARK: State
     private enum ShiftState { case off, on, caps }
-    private enum Panel { case keys, symbols, emoji, clipboard, language }
+    private enum Panel { case keys, symbols, emoji, clipboard, language, settings }
     private var shift: ShiftState = .off
     private var lastShiftTap: Date = .distantPast
     private var panel: Panel = .keys
@@ -29,6 +29,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var suggestionButtons: [UIButton] = []
     private let fixAllButton = UIButton(type: .system)
     private let clipboardButton = UIButton(type: .system)
+    private let settingsButton = UIButton(type: .system)
     private let keysStack = UIStackView()
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
@@ -123,14 +124,22 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         fixAllButton.setTitleColor(accent, for: .normal)
         fixAllButton.addTarget(self, action: #selector(fixAllTapped), for: .touchUpInside)
+        fixAllButton.widthAnchor.constraint(equalToConstant: 58).isActive = true
         suggestionStack.addArrangedSubview(fixAllButton)
 
         clipboardButton.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
         clipboardButton.tintColor = accent
         clipboardButton.accessibilityLabel = "Clipboard, last 20 copies"
         clipboardButton.addTarget(self, action: #selector(clipboardTapped), for: .touchUpInside)
-        clipboardButton.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        clipboardButton.widthAnchor.constraint(equalToConstant: 40).isActive = true
         suggestionStack.addArrangedSubview(clipboardButton)
+
+        settingsButton.setImage(UIImage(systemName: "gearshape"), for: .normal)
+        settingsButton.tintColor = accent
+        settingsButton.accessibilityLabel = "Keyboard settings"
+        settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
+        settingsButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        suggestionStack.addArrangedSubview(settingsButton)
         suggestionStack.heightAnchor.constraint(equalToConstant: 40).isActive = true
         rootStack.addArrangedSubview(suggestionStack)
 
@@ -237,93 +246,99 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         keysStack.addArrangedSubview(makeRow(rows[0]))
         keysStack.addArrangedSubview(makeRow(rows[1]))
 
-        // Third row: shift + letters + backspace
-        let third = UIStackView()
-        third.axis = .horizontal
-        third.spacing = 6
-        third.distribution = .fill
+        // Third row: shift + letters + backspace.
+        // Weighted widths (shift/backspace 1.5 units, letters 1 unit):
+        // plain .fill let the first flexible key (z) absorb all extra
+        // width, which is why z looked 3x wide and x-m were squeezed.
         let shiftKey = makeSpecialKey(
             title: nil,
             systemImage: shift == .caps ? "capslock.fill" : (shift == .on ? "shift.fill" : "shift"),
             action: #selector(shiftTapped))
-        shiftKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        third.addArrangedSubview(shiftKey)
-        for def in rows[2] {
-            third.addArrangedSubview(makeKey(def))
-        }
         let deleteKey = makeSpecialKey(title: nil, systemImage: "delete.left",
                                        action: #selector(deleteTapped))
-        deleteKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
         hold.minimumPressDuration = 0.4
         deleteKey.addGestureRecognizer(hold)
-        third.addArrangedSubview(deleteKey)
-        third.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        keysStack.addArrangedSubview(third)
+        let sideWeight: CGFloat = language == .english ? 1.5 : 1.25
+        var items: [(UIView, CGFloat)] = [(shiftKey, sideWeight)]
+        items += rows[2].map { (makeKey($0) as UIView, 1.0) }
+        items.append((deleteKey, sideWeight))
+        keysStack.addArrangedSubview(makeWeightedRow(items))
 
         keysStack.addArrangedSubview(bottomRow(symbolsActive: false))
     }
 
     private func bottomRow(symbolsActive: Bool) -> UIStackView {
-        let row = UIStackView()
-        row.axis = .horizontal
-        row.spacing = 6
-        row.distribution = .fill
-
+        // Weighted widths: space is by far the widest key (~4 units),
+        // 123/return ~1.5-1.7, the rest ~0.8-0.9. Plain .fill with a
+        // few fixed widths made space shrink to one key wide.
         let symbolsKey = makeSpecialKey(title: symbolsActive ? "ABC" : "123", systemImage: nil,
                                         action: #selector(symbolsTapped))
-        symbolsKey.widthAnchor.constraint(equalToConstant: 52).isActive = true
-        row.addArrangedSubview(symbolsKey)
-
         let emojiKey = makeSpecialKey(title: "😊", systemImage: nil, action: #selector(emojiTapped))
-        emojiKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        row.addArrangedSubview(emojiKey)
 
         // Language key: tap cycles EN / ગુ / हि, long-press opens picker.
         let langKey = makeSpecialKey(title: language.shortLabel, systemImage: nil,
                                      action: #selector(languageTapped))
         langKey.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        langKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
         let langHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
         langHold.minimumPressDuration = 0.45
         langKey.addGestureRecognizer(langHold)
-        row.addArrangedSubview(langKey)
 
         // Globe: system keyboard switch (advanceToNextInputMode).
         let globeKey = makeSpecialKey(title: nil, systemImage: "globe",
                                       action: #selector(globeTapped))
-        globeKey.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        row.addArrangedSubview(globeKey)
-
-        row.addArrangedSubview(makeKey((primary: ",", secondary: nil)))
 
         let space = makeSpecialKey(title: "space", systemImage: nil, action: #selector(spaceTapped))
         space.backgroundColor = keyColor
         space.setTitleColor(textColor, for: .normal)
-        space.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        row.addArrangedSubview(space)
-
-        row.addArrangedSubview(makeKey((primary: ".", secondary: nil)))
 
         let returnKey = makeSpecialKey(title: "return", systemImage: nil,
                                        action: #selector(returnTapped))
         returnKey.backgroundColor = accent
         returnKey.setTitleColor(.white, for: .normal)
-        returnKey.widthAnchor.constraint(equalToConstant: 72).isActive = true
-        row.addArrangedSubview(returnKey)
 
+        return makeWeightedRow([
+            (symbolsKey, 1.5), (emojiKey, 0.9), (langKey, 0.9), (globeKey, 0.9),
+            (makeKey((primary: ",", secondary: nil)), 0.8),
+            (space, 4.0),
+            (makeKey((primary: ".", secondary: nil)), 0.8),
+            (returnKey, 1.7)
+        ])
+    }
+
+    /// Horizontal row where each view's width is proportional to its
+    /// weight. Every width is constrained relative to the first view,
+    /// so Auto Layout has exactly one solution — no key can balloon or
+    /// shrink based on its title's intrinsic size.
+    private func makeWeightedRow(_ items: [(UIView, CGFloat)]) -> UIStackView {
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 6
+        row.distribution = .fill
+        for (view, _) in items {
+            view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            row.addArrangedSubview(view)
+        }
+        if let (reference, referenceWeight) = items.first {
+            for (view, weight) in items.dropFirst() {
+                view.widthAnchor.constraint(
+                    equalTo: reference.widthAnchor,
+                    multiplier: weight / referenceWeight).isActive = true
+            }
+        }
         row.heightAnchor.constraint(equalToConstant: 52).isActive = true
         return row
     }
 
     private func makeRow(_ defs: [KeyDef]) -> UIStackView {
-        let row = UIStackView()
-        row.axis = .horizontal
-        row.spacing = 6
-        row.distribution = .fillEqually
-        for def in defs { row.addArrangedSubview(makeKey(def)) }
-        row.heightAnchor.constraint(equalToConstant: 52).isActive = true
-        return row
+        var items: [(UIView, CGFloat)] = defs.map { (makeKey($0) as UIView, 1.0) }
+        if defs.count == 9 {
+            // Centre the 9-key row (a-l) like iOS: half-key spacers.
+            items.insert((UIView(), 0.5), at: 0)
+            items.append((UIView(), 0.5))
+        }
+        return makeWeightedRow(items)
     }
 
     private func makeKey(_ def: KeyDef) -> KeyButton {
@@ -378,10 +393,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     // MARK: - Key actions
 
     private func feedback() {
-        if Shared.defaults.bool(forKey: Shared.Key.haptics) {
+        if Shared.hapticsEnabled {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
-        if Shared.defaults.bool(forKey: Shared.Key.keySound) {
+        if Shared.keySoundEnabled {
             UIDevice.current.playInputClick()
         }
     }
@@ -463,7 +478,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func spaceTapped() {
         feedback()
         // Auto-correct the current word on space (English / supported checker).
-        if Shared.defaults.bool(forKey: Shared.Key.autoCorrect),
+        if Shared.autoCorrectEnabled,
            let ctx = currentWordContext(), !ctx.isPrevious,
            let fix = correction(for: ctx.word) {
             replaceWord(ctx, with: fix)
@@ -620,6 +635,65 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         var recents = recentEmojis().filter { $0 != emoji }
         recents.insert(emoji, at: 0)
         Shared.defaults.set(Array(recents.prefix(24)), forKey: Shared.Key.recentEmojis)
+    }
+
+    // MARK: In-keyboard settings
+    //
+    // These toggles always work, even if the sideload signer broke the
+    // App Group between the main app and this extension (then app
+    // Settings cannot reach the keyboard). Writes go through
+    // Shared.setBool: shared suite + local copy, newest wins.
+
+    @objc private func settingsTapped() {
+        feedback()
+        if panel == .settings {
+            showPanel(.keys); rebuildKeys(); return
+        }
+        buildSettingsPanel()
+        showPanel(.settings)
+    }
+
+    private func buildSettingsPanel() {
+        clearPanel()
+        addPanelTitle("Keyboard settings")
+        if !Shared.appGroupAvailable {
+            addPanelTitle("Note: app Settings cannot reach this keyboard on this install (signer removed the shared App Group). Change settings here instead — they apply immediately.")
+        }
+        addSettingRow(title: "Auto-correct on space",
+                      isOn: Shared.autoCorrectEnabled,
+                      key: Shared.Key.autoCorrect)
+        addSettingRow(title: "Haptic feedback",
+                      isOn: Shared.hapticsEnabled,
+                      key: Shared.Key.haptics)
+        addSettingRow(title: "Key click sound",
+                      isOn: Shared.keySoundEnabled,
+                      key: Shared.Key.keySound)
+        let back = panelButton(title: "←  Back to keyboard")
+        back.addAction(UIAction { [weak self] _ in
+            self?.showPanel(.keys); self?.rebuildKeys()
+        }, for: .touchUpInside)
+        panelStack.addArrangedSubview(back)
+    }
+
+    private func addSettingRow(title: String, isOn: Bool, key: String) {
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .center
+        let label = UILabel()
+        label.text = title
+        label.font = .systemFont(ofSize: 16)
+        label.textColor = textColor
+        row.addArrangedSubview(label)
+        let toggle = UISwitch()
+        toggle.isOn = isOn
+        toggle.addAction(UIAction { action in
+            guard let sender = action.sender as? UISwitch else { return }
+            Shared.setBool(sender.isOn, forKey: key)
+        }, for: .valueChanged)
+        row.addArrangedSubview(toggle)
+        row.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
+        panelStack.addArrangedSubview(row)
     }
 
     // MARK: Clipboard
