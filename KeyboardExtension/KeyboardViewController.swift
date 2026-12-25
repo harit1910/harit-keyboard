@@ -30,6 +30,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private let fixAllButton = UIButton(type: .system)
     private let clipboardButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
+    private let languageButton = UIButton(type: .system)
     private let keysStack = UIStackView()
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
@@ -43,9 +44,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         default: return traitCollection.userInterfaceStyle == .dark
         }
     }
-    private var bgColor: UIColor { isDark ? UIColor(white: 0.12, alpha: 1) : UIColor(white: 0.82, alpha: 1) }
-    private var keyColor: UIColor { isDark ? UIColor(white: 0.28, alpha: 1) : .white }
-    private var specialKeyColor: UIColor { isDark ? UIColor(white: 0.20, alpha: 1) : UIColor(white: 0.68, alpha: 1) }
+    private var bgColor: UIColor { isDark ? UIColor(white: 0.11, alpha: 1) : UIColor(red: 0.82, green: 0.83, blue: 0.86, alpha: 1) }
+    private var keyColor: UIColor { isDark ? UIColor(white: 0.30, alpha: 1) : .white }
+    private var specialKeyColor: UIColor { isDark ? UIColor(white: 0.22, alpha: 1) : .white }
     private var textColor: UIColor { isDark ? .white : .black }
     private var accent: UIColor { .systemBlue }
 
@@ -95,7 +96,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         view.backgroundColor = bgColor
 
         rootStack.axis = .vertical
-        rootStack.spacing = 6
+        rootStack.spacing = 5
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(rootStack)
         NSLayoutConstraint.activate([
@@ -120,31 +121,41 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             suggestionStack.addArrangedSubview(b)
             b.widthAnchor.constraint(equalTo: suggestionButtons[0].widthAnchor).isActive = (i > 0)
         }
+        languageButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        languageButton.setTitleColor(accent, for: .normal)
+        languageButton.accessibilityLabel = "Keyboard language"
+        languageButton.addTarget(self, action: #selector(languageTapped), for: .touchUpInside)
+        let langHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
+        langHold.minimumPressDuration = 0.45
+        languageButton.addGestureRecognizer(langHold)
+        languageButton.widthAnchor.constraint(equalToConstant: 38).isActive = true
+        suggestionStack.addArrangedSubview(languageButton)
+
         fixAllButton.setTitle("Fix all", for: .normal)
         fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
         fixAllButton.setTitleColor(accent, for: .normal)
         fixAllButton.addTarget(self, action: #selector(fixAllTapped), for: .touchUpInside)
-        fixAllButton.widthAnchor.constraint(equalToConstant: 58).isActive = true
+        fixAllButton.widthAnchor.constraint(equalToConstant: 52).isActive = true
         suggestionStack.addArrangedSubview(fixAllButton)
 
         clipboardButton.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
         clipboardButton.tintColor = accent
         clipboardButton.accessibilityLabel = "Clipboard, last 20 copies"
         clipboardButton.addTarget(self, action: #selector(clipboardTapped), for: .touchUpInside)
-        clipboardButton.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        clipboardButton.widthAnchor.constraint(equalToConstant: 34).isActive = true
         suggestionStack.addArrangedSubview(clipboardButton)
 
         settingsButton.setImage(UIImage(systemName: "gearshape"), for: .normal)
         settingsButton.tintColor = accent
         settingsButton.accessibilityLabel = "Keyboard settings"
         settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
-        settingsButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
+        settingsButton.widthAnchor.constraint(equalToConstant: 32).isActive = true
         suggestionStack.addArrangedSubview(settingsButton)
-        suggestionStack.heightAnchor.constraint(equalToConstant: 40).isActive = true
+        suggestionStack.heightAnchor.constraint(equalToConstant: 36).isActive = true
         rootStack.addArrangedSubview(suggestionStack)
 
         keysStack.axis = .vertical
-        keysStack.spacing = 8
+        keysStack.spacing = 10
         rootStack.addArrangedSubview(keysStack)
 
         panelScroll.isHidden = true
@@ -160,7 +171,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor)
         ])
         rootStack.addArrangedSubview(panelScroll)
-        panelScroll.heightAnchor.constraint(equalToConstant: 216).isActive = true
+        panelScroll.heightAnchor.constraint(equalToConstant: 202).isActive = true
 
         popupLabel.isHidden = true
         popupLabel.textAlignment = .center
@@ -231,6 +242,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         view.backgroundColor = bgColor
         keysStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
+        languageButton.setTitle(language.shortLabel, for: .normal)
 
         keysStack.addArrangedSubview(makeRow(numberRow))
 
@@ -269,40 +281,26 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func bottomRow(symbolsActive: Bool) -> UIStackView {
-        // Weighted widths: space is by far the widest key (~4 units),
-        // 123/return ~1.5-1.7, the rest ~0.8-0.9. Plain .fill with a
-        // few fixed widths made space shrink to one key wide.
+        // Apple-style bottom row: 123 / emoji / very wide blank space /
+        // return. Language lives in the suggestion bar;
+        // comma/period are on the symbols page.
         let symbolsKey = makeSpecialKey(title: symbolsActive ? "ABC" : "123", systemImage: nil,
                                         action: #selector(symbolsTapped))
+        symbolsKey.titleLabel?.font = .systemFont(ofSize: 17)
         let emojiKey = makeSpecialKey(title: "😊", systemImage: nil, action: #selector(emojiTapped))
+        emojiKey.titleLabel?.font = .systemFont(ofSize: 22)
+        let emojiHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
+        emojiHold.minimumPressDuration = 0.45
+        emojiKey.addGestureRecognizer(emojiHold)
 
-        // Language key: tap cycles EN / ગુ / हि, long-press opens picker.
-        let langKey = makeSpecialKey(title: language.shortLabel, systemImage: nil,
-                                     action: #selector(languageTapped))
-        langKey.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        let langHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
-        langHold.minimumPressDuration = 0.45
-        langKey.addGestureRecognizer(langHold)
-
-        // Globe: system keyboard switch (advanceToNextInputMode).
-        let globeKey = makeSpecialKey(title: nil, systemImage: "globe",
-                                      action: #selector(globeTapped))
-
-        let space = makeSpecialKey(title: "space", systemImage: nil, action: #selector(spaceTapped))
-        space.backgroundColor = keyColor
-        space.setTitleColor(textColor, for: .normal)
-
-        let returnKey = makeSpecialKey(title: "return", systemImage: nil,
+        let space = makeSpecialKey(title: nil, systemImage: nil, action: #selector(spaceTapped))
+        space.accessibilityLabel = "Space"
+        let returnKey = makeSpecialKey(title: nil, systemImage: "arrow.turn.down.left",
                                        action: #selector(returnTapped))
-        returnKey.backgroundColor = accent
-        returnKey.setTitleColor(.white, for: .normal)
+        returnKey.accessibilityLabel = "Return"
 
         return makeWeightedRow([
-            (symbolsKey, 1.5), (emojiKey, 0.9), (langKey, 0.9), (globeKey, 0.9),
-            (makeKey((primary: ",", secondary: nil)), 0.8),
-            (space, 4.0),
-            (makeKey((primary: ".", secondary: nil)), 0.8),
-            (returnKey, 1.7)
+            (symbolsKey, 1.25), (emojiKey, 1.05), (space, 5.2), (returnKey, 1.9)
         ])
     }
 
@@ -313,7 +311,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private func makeWeightedRow(_ items: [(UIView, CGFloat)]) -> UIStackView {
         let row = UIStackView()
         row.axis = .horizontal
-        row.spacing = 6
+        row.spacing = 5
         row.distribution = .fill
         for (view, _) in items {
             view.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -327,7 +325,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                     multiplier: weight / referenceWeight).isActive = true
             }
         }
-        row.heightAnchor.constraint(equalToConstant: 52).isActive = true
+        row.heightAnchor.constraint(equalToConstant: 42).isActive = true
         return row
     }
 
@@ -345,28 +343,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let button = KeyButton(type: .custom)
         button.primary = def.primary
         button.secondary = def.secondary
-        let shown = (language == .english && shift != .off)
-            ? def.primary.uppercased() : def.primary
+        // Apple-style uppercase labels; typing stays lowercase
+        // unless shift/caps is on (handled in keyTapped).
+        let shown = language == .english ? def.primary.uppercased() : def.primary
         button.setTitle(shown, for: .normal)
         button.setTitleColor(textColor, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 20)
+        button.titleLabel?.font = .systemFont(ofSize: 22)
         button.backgroundColor = keyColor
-        button.layer.cornerRadius = 8
+        button.layer.cornerRadius = 9
         button.layer.shadowColor = UIColor.black.cgColor
         button.layer.shadowOpacity = 0.18
         button.layer.shadowOffset = CGSize(width: 0, height: 1)
         button.layer.shadowRadius = 0
-        if let secondary = def.secondary {
-            let hint = UILabel()
-            hint.text = secondary
-            hint.font = .systemFont(ofSize: 9)
-            hint.textColor = .secondaryLabel
-            hint.translatesAutoresizingMaskIntoConstraints = false
-            button.addSubview(hint)
-            NSLayoutConstraint.activate([
-                hint.topAnchor.constraint(equalTo: button.topAnchor, constant: 2),
-                hint.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -4)
-            ])
+        if def.secondary != nil {
+            // Clean Apple look: no secondary label shown, but
+            // long-press still inserts the symbol.
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
             hold.minimumPressDuration = 0.35
             button.addGestureRecognizer(hold)
@@ -383,9 +374,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             button.tintColor = textColor
         }
         button.setTitleColor(textColor, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 16)
+        button.titleLabel?.font = .systemFont(ofSize: 17)
         button.backgroundColor = specialKeyColor
-        button.layer.cornerRadius = 8
+        button.layer.cornerRadius = 9
+        button.layer.shadowColor = UIColor.black.cgColor
+        button.layer.shadowOpacity = 0.18
+        button.layer.shadowOffset = CGSize(width: 0, height: 1)
+        button.layer.shadowRadius = 0
         button.addTarget(self, action: action, for: .touchUpInside)
         return button
     }
@@ -500,11 +495,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         rebuildKeys()
     }
 
-    @objc private func globeTapped() {
-        feedback()
-        advanceToNextInputMode()
-    }
-
     // MARK: Language switching
 
     @objc private func languageTapped() {
@@ -541,7 +531,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             b.addAction(UIAction { [weak self] _ in self?.setLanguage(lang) }, for: .touchUpInside)
             panelStack.addArrangedSubview(b)
         }
-        addPanelTitle("Tip: globe key switches to other iPhone keyboards. Enable/disable languages in the Harit Keyboard app → Settings.")
+        addPanelTitle("Tip: use the system globe below the keyboard to switch iPhone keyboards. Enable/disable languages in the Harit Keyboard app → Settings.")
     }
 
     // MARK: - Panels (emoji / clipboard / language)
