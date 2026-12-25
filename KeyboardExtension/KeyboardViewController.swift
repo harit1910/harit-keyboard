@@ -10,7 +10,8 @@ final class KeyButton: UIButton {
 /// button in the bottom row), EN / ગુજરાતી / हिन्दी layouts,
 /// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
-final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback {
+final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback,
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
 
     var enableInputClicksWhenVisible: Bool { true }
 
@@ -33,6 +34,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private let clipboardButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
     private let keysStack = UIStackView()
+    private let emojiContainer = UIView()
+    private var emojiCollection: UICollectionView!
+    private let emojiTabStack = UIStackView()
+    private var emojiTabButtons: [UIButton] = []
+    private var selectedEmojiCategory = 0
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
     private let popupLabel = UILabel()
@@ -79,6 +85,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         pasteboardTimer?.invalidate()
         pasteboardTimer = nil
         stopDeleteTimer()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        emojiCollection?.collectionViewLayout.invalidateLayout()
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -163,6 +174,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         ])
         rootStack.addArrangedSubview(panelScroll)
         panelScroll.heightAnchor.constraint(equalToConstant: 250).isActive = true
+
+        buildEmojiContainer()
+        rootStack.addArrangedSubview(emojiContainer)
+        emojiContainer.heightAnchor.constraint(equalToConstant: 250).isActive = true
+        emojiContainer.isHidden = true
 
         popupLabel.isHidden = true
         popupLabel.textAlignment = .center
@@ -562,7 +578,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         panel = newPanel
         let showKeys = (newPanel == .keys || newPanel == .symbols)
         keysStack.isHidden = !showKeys
-        panelScroll.isHidden = showKeys
+        emojiContainer.isHidden = (newPanel != .emoji)
+        panelScroll.isHidden = showKeys || newPanel == .emoji
     }
 
     private func clearPanel() {
@@ -595,58 +612,229 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if panel == .emoji {
             showPanel(.keys); rebuildKeys(); return
         }
-        buildEmojiPanel()
         showPanel(.emoji)
+        buildEmojiPanel()
+    }
+
+    // MARK: Apple-style emoji panel
+    //
+    // Full Unicode emoji set in Apple categories, 8-column scrolling
+    // grid with section headers, category tab bar at the bottom with
+    // ABC (back to letters) and backspace — like the iOS emoji
+    // keyboard. The old panel had only ~66 emojis in stretched rows.
+
+    private struct EmojiCategory {
+        let name: String
+        let icon: String
+        let emojis: [String]
+    }
+
+    private var emojiCategories: [EmojiCategory] {
+        [EmojiCategory(name: "Frequently Used", icon: "🕘", emojis: recentEmojis())]
+            + EmojiData.categories.map {
+                EmojiCategory(name: $0.name, icon: $0.icon, emojis: $0.emojis)
+            }
+    }
+
+    private func buildEmojiContainer() {
+        emojiContainer.backgroundColor = .clear
+
+        let layout = UICollectionViewFlowLayout()
+        layout.scrollDirection = .vertical
+        layout.minimumInteritemSpacing = 2
+        layout.minimumLineSpacing = 2
+        layout.sectionInset = UIEdgeInsets(top: 2, left: 6, bottom: 8, right: 6)
+        layout.headerReferenceSize = CGSize(width: 0, height: 26)
+
+        emojiCollection = UICollectionView(frame: .zero, collectionViewLayout: layout)
+        emojiCollection.backgroundColor = .clear
+        emojiCollection.dataSource = self
+        emojiCollection.delegate = self
+        emojiCollection.showsVerticalScrollIndicator = false
+        emojiCollection.register(EmojiCell.self, forCellWithReuseIdentifier: "emoji")
+        emojiCollection.register(EmojiHeader.self,
+                                 forSupplementaryViewOfKind: UICollectionView.elementKindSectionHeader,
+                                 withReuseIdentifier: "header")
+        emojiCollection.translatesAutoresizingMaskIntoConstraints = false
+        emojiContainer.addSubview(emojiCollection)
+
+        // Bottom bar: ABC | category tabs | backspace (Apple layout).
+        let bar = UIStackView()
+        bar.axis = .horizontal
+        bar.spacing = 2
+        bar.alignment = .fill
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        emojiContainer.addSubview(bar)
+
+        let abc = UIButton(type: .system)
+        abc.setTitle("ABC", for: .normal)
+        abc.titleLabel?.font = .systemFont(ofSize: 16, weight: .medium)
+        abc.setTitleColor(textColor, for: .normal)
+        abc.accessibilityLabel = "Back to letters"
+        abc.addAction(UIAction { [weak self] _ in
+            self?.feedback()
+            self?.showPanel(.keys)
+            self?.rebuildKeys()
+        }, for: .touchUpInside)
+        abc.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        bar.addArrangedSubview(abc)
+
+        let tabScroll = UIScrollView()
+        tabScroll.showsHorizontalScrollIndicator = false
+        emojiTabStack.axis = .horizontal
+        emojiTabStack.spacing = 2
+        emojiTabStack.translatesAutoresizingMaskIntoConstraints = false
+        tabScroll.addSubview(emojiTabStack)
+        NSLayoutConstraint.activate([
+            emojiTabStack.leadingAnchor.constraint(equalTo: tabScroll.leadingAnchor),
+            emojiTabStack.trailingAnchor.constraint(equalTo: tabScroll.trailingAnchor),
+            emojiTabStack.topAnchor.constraint(equalTo: tabScroll.topAnchor),
+            emojiTabStack.bottomAnchor.constraint(equalTo: tabScroll.bottomAnchor),
+            emojiTabStack.heightAnchor.constraint(equalTo: tabScroll.heightAnchor)
+        ])
+        bar.addArrangedSubview(tabScroll)
+
+        let delete = UIButton(type: .system)
+        delete.setImage(UIImage(systemName: "delete.left"), for: .normal)
+        delete.tintColor = textColor
+        delete.accessibilityLabel = "Delete"
+        delete.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
+        let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
+        hold.minimumPressDuration = 0.4
+        delete.addGestureRecognizer(hold)
+        delete.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        bar.addArrangedSubview(delete)
+
+        NSLayoutConstraint.activate([
+            emojiCollection.leadingAnchor.constraint(equalTo: emojiContainer.leadingAnchor),
+            emojiCollection.trailingAnchor.constraint(equalTo: emojiContainer.trailingAnchor),
+            emojiCollection.topAnchor.constraint(equalTo: emojiContainer.topAnchor),
+            emojiCollection.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: emojiContainer.leadingAnchor),
+            bar.trailingAnchor.constraint(equalTo: emojiContainer.trailingAnchor),
+            bar.bottomAnchor.constraint(equalTo: emojiContainer.bottomAnchor),
+            bar.heightAnchor.constraint(equalToConstant: 44)
+        ])
     }
 
     private func buildEmojiPanel() {
-        clearPanel()
-        let categories: [(String, [String])] = [
-            ("Recent", recentEmojis()),
-            ("Smileys", ["😀","😁","😂","🤣","😊","😍","😘","😎","🤔","😴","🥳","😢","😭","😡","🙏","👍","👎","👏","🙌","💪"]),
-            ("Hearts", ["❤️","🧡","💛","💚","💙","💜","🖤","🤍","💕","💖","✨","⭐","🔥","🎉","🎂","🌸","🌹","🍀"]),
-            ("Food & Chai", ["☕","🍵","🍔","🍕","🍟","🌮","🍦","🍫","🍎","🍌","🥭","🍇"]),
-            ("Festival & Family", ["🪔","🎄","🎅","👶","👨‍👩‍👧","💄","👰","🤵","💍","🏏","⚽","🚗","✈️","🏠","📱","💰"])
-        ]
-        for (name, emojis) in categories where !emojis.isEmpty {
-            addPanelTitle(name)
-            var index = 0
-            while index < emojis.count {
-                let row = UIStackView()
-                row.axis = .horizontal
-                row.distribution = .fillEqually
-                row.spacing = 4
-                for emoji in emojis[index..<min(index + 8, emojis.count)] {
-                    let b = UIButton(type: .system)
-                    b.setTitle(emoji, for: .normal)
-                    b.titleLabel?.font = .systemFont(ofSize: 28)
-                    b.heightAnchor.constraint(equalToConstant: 44).isActive = true
-                    b.addAction(UIAction { [weak self] _ in
-                        self?.feedback()
-                        self?.textDocumentProxy.insertText(emoji)
-                        self?.rememberEmoji(emoji)
-                    }, for: .touchUpInside)
-                    row.addArrangedSubview(b)
-                }
-                panelStack.addArrangedSubview(row)
-                index += 8
+        // Rebuild category tabs (recents count can change selection).
+        emojiTabStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        emojiTabButtons = []
+        for (index, category) in emojiCategories.enumerated() {
+            let b = UIButton(type: .system)
+            b.setTitle(category.icon, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 19)
+            b.accessibilityLabel = category.name
+            b.tag = index
+            b.layer.cornerRadius = 8
+            b.widthAnchor.constraint(equalToConstant: 40).isActive = true
+            b.addAction(UIAction { [weak self] _ in
+                self?.selectEmojiCategory(index, scroll: true)
+            }, for: .touchUpInside)
+            emojiTabStack.addArrangedSubview(b)
+            emojiTabButtons.append(b)
+        }
+        // Start on Smileys if nothing used yet, like iOS.
+        if selectedEmojiCategory == 0, recentEmojis().isEmpty {
+            selectedEmojiCategory = 1
+        }
+        emojiCollection.reloadData()
+        emojiContainer.layoutIfNeeded()
+        selectEmojiCategory(selectedEmojiCategory, scroll: true)
+    }
+
+    private func selectEmojiCategory(_ index: Int, scroll: Bool) {
+        selectedEmojiCategory = index
+        for (i, b) in emojiTabButtons.enumerated() {
+            b.backgroundColor = (i == index) ? keyColor : .clear
+        }
+        guard scroll, index < emojiCategories.count,
+              !emojiCategories[index].emojis.isEmpty else { return }
+        emojiCollection.scrollToItem(
+            at: IndexPath(item: 0, section: index),
+            at: .top, animated: false)
+        // Nudge so the section header is visible above the first row.
+        let y = max(-emojiCollection.adjustedContentInset.top,
+                    emojiCollection.contentOffset.y - 26)
+        emojiCollection.setContentOffset(
+            CGPoint(x: 0, y: y), animated: false)
+    }
+
+    // MARK: Emoji collection
+
+    func numberOfSections(in collectionView: UICollectionView) -> Int {
+        emojiCategories.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        numberOfItemsInSection section: Int) -> Int {
+        emojiCategories[section].emojis.count
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
+        let cell = collectionView.dequeueReusableCell(
+            withReuseIdentifier: "emoji", for: indexPath) as! EmojiCell
+        cell.label.text = emojiCategories[indexPath.section].emojis[indexPath.item]
+        return cell
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        viewForSupplementaryElementOfKind kind: String,
+                        at indexPath: IndexPath) -> UICollectionReusableView {
+        let header = collectionView.dequeueReusableSupplementaryView(
+            ofKind: kind, withReuseIdentifier: "header",
+            for: indexPath) as! EmojiHeader
+        header.label.text = emojiCategories[indexPath.section].name
+        header.label.textColor = isDark ? .lightGray : .darkGray
+        return header
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        layout collectionViewLayout: UICollectionViewLayout,
+                        sizeForItemAt indexPath: IndexPath) -> CGSize {
+        // 8 columns like the Apple emoji keyboard.
+        let available = collectionView.bounds.width - 12 - 7 * 2
+        let side = max(36, floor(available / 8))
+        return CGSize(width: side, height: 44)
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        didSelectItemAt indexPath: IndexPath) {
+        let emoji = emojiCategories[indexPath.section].emojis[indexPath.item]
+        feedback()
+        textDocumentProxy.insertText(emoji)
+        rememberEmoji(emoji)
+        updateSuggestions()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === emojiCollection,
+              let visible = emojiCollection.indexPathsForVisibleItems.min()
+        else { return }
+        if visible.section != selectedEmojiCategory {
+            selectedEmojiCategory = visible.section
+            for (i, b) in emojiTabButtons.enumerated() {
+                b.backgroundColor = (i == visible.section) ? keyColor : .clear
             }
         }
-        let back = panelButton(title: "←  Back to keyboard")
-        back.addAction(UIAction { [weak self] _ in
-            self?.showPanel(.keys); self?.rebuildKeys()
-        }, for: .touchUpInside)
-        panelStack.addArrangedSubview(back)
     }
 
     private func recentEmojis() -> [String] {
-        Shared.defaults.stringArray(forKey: Shared.Key.recentEmojis) ?? []
+        // Extension-local defaults first: always works, even when
+        // Sideloadly strips the App Group.
+        UserDefaults.standard.stringArray(forKey: Shared.Key.recentEmojis)
+            ?? Shared.defaults.stringArray(forKey: Shared.Key.recentEmojis)
+            ?? []
     }
 
     private func rememberEmoji(_ emoji: String) {
         var recents = recentEmojis().filter { $0 != emoji }
         recents.insert(emoji, at: 0)
-        Shared.defaults.set(Array(recents.prefix(24)), forKey: Shared.Key.recentEmojis)
+        let trimmed = Array(recents.prefix(32))
+        UserDefaults.standard.set(trimmed, forKey: Shared.Key.recentEmojis)
+        Shared.defaults.set(trimmed, forKey: Shared.Key.recentEmojis)
     }
 
     // MARK: In-keyboard settings
@@ -887,5 +1075,129 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             textDocumentProxy.adjustTextPosition(byCharacterOffset: -after.count)
         }
         updateSuggestions()
+    }
+}
+
+// MARK: - Emoji cells
+
+private final class EmojiCell: UICollectionViewCell {
+    let label = UILabel()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 30)
+        label.textAlignment = .center
+        label.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            label.topAnchor.constraint(equalTo: contentView.topAnchor),
+            label.bottomAnchor.constraint(equalTo: contentView.bottomAnchor)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+private final class EmojiHeader: UICollectionReusableView {
+    let label = UILabel()
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor),
+            label.topAnchor.constraint(equalTo: topAnchor),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor)
+        ])
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// Full emoji set in Apple categories. Lists are space-separated
+/// strings split at runtime to keep the source compact.
+private enum EmojiData {
+    struct Category { let name: String; let icon: String; let emojis: [String] }
+
+    private static func list(_ text: String) -> [String] {
+        text.split(separator: " ").map(String.init)
+    }
+
+    static let categories: [Category] = [
+
+        Category(name: "Smileys & People", icon: "😀", emojis: list(
+            "😀 😃 😄 😁 😆 😅 🤣 😂 🙂 🙃 🫠 😉 😊 😇 🥰 😍 🤩 😘 😗 ☺️ 😚 😙 🥲 😋 😛 😜 🤪 😝 🤑 🤗 🤭 🫢 🫣 🤫 🤔 🫡 🤐 🤨 😐 😑 😶 🫥 "
+            + "😶‍🌫️ 😏 😒 🙄 😬 😮‍💨 🤥 🫨 🙂‍↔️ 🙂‍↕️ 😌 😔 😪 🤤 😴 😷 🤒 🤕 🤢 🤮 🤧 🥵 🥶 🥴 😵 😵‍💫 🤯 🤠 🥳 🥸 😎 🤓 🧐 😕 🫤 😟 "
+            + "🙁 ☹️ 😮 😯 😲 😳 🥺 🥹 😦 😧 😨 😰 😥 😢 😭 😱 😖 😣 😞 😓 😩 😫 🥱 😤 😡 😠 🤬 😈 👿 💀 ☠️ 💩 🤡 👹 👺 👻 👽 👾 🤖 😺 😸 "
+            + "😹 😻 😼 😽 🙀 😿 😾 🙈 🙉 🙊 💋 💌 💘 💝 💖 💗 💓 💞 💕 💟 ❣️ 💔 ❤️‍🔥 ❤️‍🩹 ❤️ 🩷 🧡 💛 💚 💙 🩵 💜 🤎 🖤 🩶 🤍 💯 💢 "
+            + "💥 💫 💦 💨 🕳️ 💬 👁️‍🗨️ 🗨️ 🗯️ 💭 💤 👋 🤚 🖐️ ✋ 🖖 🫱 🫲 🫳 🫴 👌 🤌 🤏 ✌️ 🤞 🫰 🤟 🤘 🤙 👈 👉 👆 🖕 👇 ☝️ 🫵 👍 "
+            + "👎 ✊ 👊 🤛 🤜 👏 🙌 🫶 👐 🤲 🤝 🙏 ✍️ 💅 🤳 💪 🦾 🦿 🦵 🦶 👂 🦻 👃 🧠 🫀 🫁 🦷 🦴 👀 👁️ 👅 👄 🫦 👶 👧 🧒 👦 👩 🧑 👨 "
+            + "👩‍🦱 🧑‍🦱 👨‍🦱 👩‍🦰 🧑‍🦰 👨‍🦰 👱‍♀️ 👱 👱‍♂️ 👩‍🦳 🧑‍🦳 👨‍🦳 👩‍🦲 🧑‍🦲 👨‍🦲 🧔‍♀️ 🧔 🧔‍♂️ 👵 🧓 👴 👲 👳‍♀️ "
+            + "👳 👳‍♂️ 🧕 👮‍♀️ 👮 👮‍♂️ 👷‍♀️ 👷 👷‍♂️ 💂‍♀️ 💂 💂‍♂️ 🕵️‍♀️ 🕵️ 🕵️‍♂️ 👩‍⚕️ 🧑‍⚕️ 👨‍⚕️ 👩‍🌾 🧑‍🌾 "
+            + "👨‍🌾 👩‍🍳 🧑‍🍳 👨‍🍳 👩‍🎓 🧑‍🎓 👨‍🎓 👩‍🎤 🧑‍🎤 👨‍🎤 👩‍🏫 🧑‍🏫 👨‍🏫 👩‍🏭 🧑‍🏭 👨‍🏭 👩‍💻 🧑‍💻 👨‍💻 👩‍💼 🧑‍💼 "
+            + "👨‍💼 👩‍🔧 🧑‍🔧 👨‍🔧 👩‍🔬 🧑‍🔬 👨‍🔬 👩‍🎨 🧑‍🎨 👨‍🎨 👩‍🚒 🧑‍🚒 👨‍🚒 👩‍✈️ 🧑‍✈️ 👨‍✈️ 👩‍🚀 🧑‍🚀 👨‍🚀 👩‍⚖️ "
+            + "🧑‍⚖️ 👨‍⚖️ 👰‍♀️ 👰 👰‍♂️ 🤵‍♀️ 🤵 🤵‍♂️ 👸 🫅 🤴 🥷 🦸‍♀️ 🦸 🦸‍♂️ 🦹‍♀️ 🦹 🦹‍♂️ 🧙‍♀️ 🧙 🧙‍♂️ 🧚‍♀️ 🧚 "
+            + "🧚‍♂️ 🧛‍♀️ 🧛 🧛‍♂️ 🧜‍♀️ 🧜 🧜‍♂️ 🧝‍♀️ 🧝 🧝‍♂️ 🧞‍♀️ 🧞 🧞‍♂️ 🧟‍♀️ 🧟 🧟‍♂️ 🧌 💆‍♀️ 💆 💆‍♂️ 💇‍♀️ "
+            + "💇 💇‍♂️ 🚶‍♀️ 🚶 🚶‍♂️ 🧍‍♀️ 🧍 🧍‍♂️ 🧎‍♀️ 🧎 🧎‍♂️ 👩‍🦯 🧑‍🦯 👨‍🦯 👩‍🦼 🧑‍🦼 👨‍🦼 👩‍🦽 🧑‍🦽 👨‍🦽 🏃‍♀️ "
+            + "🏃 🏃‍♂️ 💃 🕺 🕴️ 👯‍♀️ 👯 👯‍♂️ 🧖‍♀️ 🧖 🧖‍♂️ 🧗‍♀️ 🧗 🧗‍♂️ 🤺 🏇 ⛷️ 🏂 🏌️‍♀️ 🏌️ 🏌️‍♂️ 🏄‍♀️ 🏄 "
+            + "🏄‍♂️ 🚣‍♀️ 🚣 🚣‍♂️ 🏊‍♀️ 🏊 🏊‍♂️ ⛹️‍♀️ ⛹️ ⛹️‍♂️ 🏋️‍♀️ 🏋️ 🏋️‍♂️ 🚴‍♀️ 🚴 🚴‍♂️ 🚵‍♀️ 🚵 🚵‍♂️ "
+            + "🤸‍♀️ 🤸 🤸‍♂️ 🤼‍♀️ 🤼 🤼‍♂️ 🤽‍♀️ 🤽 🤽‍♂️ 🤾‍♀️ 🤾 🤾‍♂️ 🤹‍♀️ 🤹 🤹‍♂️ 🧘‍♀️ 🧘 🧘‍♂️ 🛀 🛌 👭 👫 👬 💏 "
+            + "👩‍❤️‍👩 👨‍❤️‍👨 👩‍❤️‍👨 💑 👩‍❤️‍💋‍👩 👨‍❤️‍💋‍👨 👩‍❤️‍💋‍👨 👪 👨‍👩‍👦 👨‍👩‍👧 👨‍👩‍👧‍👦 👨‍👩‍👦‍👦 "
+            + "👨‍👩‍👧‍👧 👨‍👨‍👦 👨‍👨‍👧 👨‍👨‍👧‍👦 👨‍👨‍👦‍👦 👨‍👨‍👧‍👧 👩‍👩‍👦 👩‍👩‍👧 👩‍👩‍👧‍👦 👩‍👩‍👦‍👦 👩‍👩‍👧‍👧 👨‍👦 "
+            + "👨‍👦‍👦 👨‍👧 👨‍👧‍👦 👨‍👧‍👧 👩‍👦 👩‍👦‍👦 👩‍👧 👩‍👧‍👦 👩‍👧‍👧 🗣️ 👤 👥 🫂 👓 🕶️ 🥽 🥼 🦺 👔 👕 👖 🧣 🧤 🧥 🧦 👗 "
+            + "👘 🥻 🩱 🩲 🩳 👙 👚 🪭 👛 👜 👝 🛍️ 🎒 🩴 👞 👟 🥾 🥿 👠 👡 🩰 👢 🪮 👑 👒 🎩 🎓 🧢 🪖 ⛑️ 📿 💄 💍 💎")),
+        Category(name: "Animals & Nature", icon: "🐶", emojis: list(
+            "🐶 🐱 🐭 🐹 🐰 🦊 🐻 🐼 🐻‍❄️ 🐨 🐯 🦁 🐮 🐷 🐽 🐸 🐵 🙈 🙉 🙊 🐒 🐔 🐧 🐦 🐤 🐣 🐥 🦆 🦅 🦉 🦇 🐺 🐗 🐴 🦄 🐝 🪱 🐛 🦋 🐌 🐞 🐜 "
+            + "🪰 🪲 🪳 🦟 🦗 🕷️ 🕸️ 🦂 🐢 🐍 🦎 🦖 🦕 🐙 🦑 🦐 🦞 🦀 🐡 🐠 🐟 🐬 🐳 🐋 🦈 🦭 🐊 🐅 🐆 🦓 🦍 🦧 🦣 🐘 🦛 🦏 🐪 🐫 🦒 🦘 🦬 "
+            + "🐃 🐂 🐄 🐎 🐖 🐏 🐑 🦙 🐐 🦌 🐕 🐩 🦮 🐕‍🦺 🐈 🐈‍⬛ 🪶 🐓 🦃 🦤 🦚 🦜 🦢 🦩 🕊️ 🐇 🦝 🦨 🦡 🦫 🦦 🦥 🐁 🐀 🐿️ 🦔 🐾 🐉 🐲 "
+            + "🌵 🎄 🌲 🌳 🌴 🪵 🌱 🌿 ☘️ 🍀 🎍 🪴 🎋 🍃 🍂 🍁 🍄 🪨 🪹 🪺 🌾 💐 🌷 🌹 🥀 🌺 🌸 🌼 🌻 🪻 🪷 🌍 🌎 🌏 🌐 🗺️ 🗾 🧭 🏔️ ⛰️ "
+            + "🌋 🗻 🏕️ 🏖️ 🏜️ 🏝️ 🏞️ 🌅 🌄 🌠 🎇 🎆 🌇 🌆 🏙️ 🌃 🌌 🌉 🌁 ⭐ 🌟 💫 ✨ ⚡ ☄️ 💥 🔥 🌪️ 🌈 ☀️ 🌤️ ⛅ 🌥️ ☁️ 🌦️ "
+            + "🌧️ ⛈️ 🌩️ 🌨️ ❄️ ☃️ ⛄ 🌬️ 💨 💧 💦 ☔ ☂️ 🌊 🌫️ 🌔 🌕 🌖 🌗 🌘 🌑 🌒 🌓 🌙 🌚 🌛 🌜 🌝 🌞 🪐")),
+        Category(name: "Food & Drink", icon: "🍔", emojis: list(
+            "🍏 🍎 🍐 🍊 🍋 🍋‍🟩 🍌 🍉 🍇 🍓 🫐 🍈 🍒 🍑 🥭 🍍 🥥 🥝 🍅 🍆 🥑 🥦 🥬 🥒 🌶️ 🫑 🌽 🥕 🫒 🧄 🧅 🥔 🍠 🫚 🫛 🍄‍🟫 🥜 🫘 🌰 🍞 🥐 "
+            + "🥖 🫓 🥨 🥯 🥞 🧇 🧀 🍖 🍗 🥩 🥓 🍔 🍟 🍕 🌭 🥪 🌮 🌯 🫔 🥙 🧆 🥚 🍳 🥘 🍲 🫕 🥣 🥗 🍿 🧈 🧂 🥫 🍱 🍘 🍙 🍚 🍛 🍜 🍝 🍠 🍢 🍣 "
+            + "🍤 🍥 🥮 🍡 🥟 🥠 🥡 🦪 🍦 🍧 🍨 🍩 🍪 🎂 🍰 🧁 🥧 🍫 🍬 🍭 🍮 🍯 🍼 🥛 ☕ 🫖 🍵 🧃 🥤 🧋 🍶 🍺 🍻 🥂 🍷 🥃 🍸 🍹 🧉 🍾 🧊 🥄 "
+            + "🍴 🍽️ 🥢 🧂")),
+        Category(name: "Activity", icon: "⚽", emojis: list(
+            "⚽ 🏀 🏈 ⚾ 🥎 🎾 🏐 🏉 🥏 🎱 🪀 🏓 🏸 🏒 🏑 🥍 🏏 🪃 🥅 ⛳ 🪁 🏹 🎣 🤿 🥊 🥋 🎽 🛹 🛼 🛷 ⛸️ 🥌 🎿 ⛷️ 🏂 🪂 🏋️ 🤼 🤸 ⛹️ 🤾 "
+            + "🏌️ 🏇 🧘 🏄 🏊 🚣 🧗 🚵 🚴 🏆 🥇 🥈 🥉 🏅 🎖️ 🏵️ 🎗️ 🎫 🎟️ 🎪 🤹 🎭 🩰 🎨 🎬 🎤 🎧 🎼 🎹 🥁 🪘 🎷 🎺 🪗 🎸 🪕 🎻 🎲 ♟️ "
+            + "🎯 🎳 🎮 🎰 🧩")),
+        Category(name: "Travel & Places", icon: "🚗", emojis: list(
+            "🚗 🚕 🚙 🚌 🚎 🏎️ 🚓 🚑 🚒 🚐 🛻 🚚 🚛 🚜 🦽 🦼 🛴 🚲 🛵 🏍️ 🛺 🚨 🚔 🚍 🚘 🚖 🚡 🚠 🚟 🚃 🚋 🚞 🚝 🚄 🚅 🚈 🚂 🚆 🚇 🚊 🚉 ✈️ "
+            + "🛫 🛬 🛩️ 💺 🛰️ 🚀 🛸 🚁 🛶 ⛵ 🚤 🛥️ 🛳️ ⛴️ 🚢 ⚓ 🪝 ⛽ 🚧 🚦 🚥 🛑 🚏 🗺️ 🗿 🗽 🗼 🏰 🏯 🏟️ 🎡 🎢 🎠 ⛲ ⛱️ 🏖️ 🏝️ "
+            + "🏜️ 🌋 ⛰️ 🏔️ 🗻 🏕️ ⛺ 🏠 🏡 🏘️ 🏚️ 🏗️ 🏭 🏢 🏬 🏣 🏤 🏥 🏦 🏨 🏪 🏫 🏩 💒 🏛️ ⛪ 🕌 🕍 🛕 🕋 ⛩️ 🛤️ 🛣️ 🗾 🎑 🏞️ "
+            + "🌅 🌄 🌠 🎇 🎆 🌇 🌆 🏙️ 🌃 🌌 🌉 🌁")),
+        Category(name: "Objects", icon: "💡", emojis: list(
+            "⌚ 📱 📲 💻 ⌨️ 🖥️ 🖨️ 🖱️ 🖲️ 🕹️ 🗜️ 💽 💾 💿 📀 📼 📷 📸 📹 🎥 📽️ 🎞️ 📞 ☎️ 📟 📠 📺 📻 🎙️ 🎚️ 🎛️ 🧭 ⏱️ ⏲️ ⏰ "
+            + "🕰️ ⌛ ⏳ 📡 🔋 🪫 🔌 💡 🔦 🕯️ 🪔 🧯 🛢️ 💸 💵 💴 💶 💷 🪙 💰 💳 💎 ⚖️ 🪜 🧰 🪛 🔧 🔨 ⚒️ 🛠️ ⛏️ 🪚 🔩 ⚙️ 🪤 🧱 ⛓️ 🧲 "
+            + "🔫 💣 🧨 🪓 🔪 🗡️ ⚔️ 🛡️ 🚬 ⚰️ 🪦 ⚱️ 🏺 🔮 📿 🧿 💈 ⚗️ 🔭 🔬 🕳️ 🩹 🩺 💊 💉 🩸 🧬 🦠 🧫 🧪 🌡️ 🧹 🪠 🧺 🧻 🚽 🚰 🚿 "
+            + "🛁 🛀 🧼 🪥 🪒 🧽 🪣 🧴 🔑 🗝️ 🚪 🪑 🛋️ 🛏️ 🛌 🧸 🪆 🖼️ 🪞 🪟 🛍️ 🛒 🎁 🎈 🎏 🎀 🪄 🎊 🎉 🎎 🏮 🎐 🧧 ✉️ 📩 📨 📧 💌 📥 "
+            + "📤 📦 🏷️ 📪 📫 📬 📭 📮 📯 📜 📃 📄 📑 🧾 📊 📈 📉 🗒️ 🗓️ 📆 📅 🗑️ 📇 🗃️ 🗳️ 🗄️ 📋 📁 📂 🗂️ 🗞️ 📰 📓 📔 📒 📕 📗 📘 "
+            + "📙 📚 📖 🔖 🧷 🔗 📎 🖇️ 📐 📏 🧮 📌 📍 ✂️ 🖊️ 🖋️ ✒️ 🖌️ 🖍️ 📝 ✏️ 🔍 🔎 🔏 🔐 🔒 🔓")),
+        Category(name: "Symbols", icon: "🔣", emojis: list(
+            "❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 ☮️ ✝️ ☪️ 🕉️ ☸️ ✡️ 🔯 🕎 ☯️ ☦️ 🛐 ⛎ ♈ ♉ ♊ ♋ ♌ ♍ ♎ "
+            + "♏ ♐ ♑ ♒ ♓ ⛔ 📛 🚫 🚳 🚭 🚯 🚱 🚷 📵 🔞 ☢️ ☣️ ⬆️ ↗️ ➡️ ↘️ ⬇️ ↙️ ⬅️ ↖️ ↕️ ↔️ ↩️ ↪️ ⤴️ ⤵️ 🔃 🔄 🔙 "
+            + "🔚 🔛 🔜 🔝 🛐 ⚛️ 🕉️ ✡️ ☸️ ☯️ ☦️ ☪️ ☮️ 🕎 🔯 ♈ ♉ ♊ ♋ ♌ ♍ ♎ ♏ ♐ ♑ ♒ ♓ ⛎ 🔀 🔁 🔂 ▶️ ⏩ ⏭️ ⏯️ ◀️ "
+            + "⏪ ⏮️ 🔼 ⏫ 🔽 ⏬ ⏸️ ⏹️ ⏺️ ⏏️ 🎦 🔅 🔆 📶 📳 📴 ♀️ ♂️ ⚧️ ✖️ ➕ ➖ ➗ 🟰 ♾️ ‼️ ⁉️ ❓ ❔ ❕ ❗ 〰️ 💱 💲 ⚕️ "
+            + "♻️ ⚜️ 🔱 📛 🔰 ⭕ ✅ ☑️ ✔️ ❌ ❎ ➰ ➿ 〽️ ✳️ ✴️ ❇️ ©️ ®️ ™️ 🔟 🔢 #️⃣ *️⃣ 0️⃣ 1️⃣ 2️⃣ 3️⃣ 4️⃣ "
+            + "5️⃣ 6️⃣ 7️⃣ 8️⃣ 9️⃣ 🔠 🔡 🔤 🔣 🎵 🎶 ➕ ➖ ➗ ✖️ 🟰 💲 💱 🟥 🟧 🟨 🟩 🟦 🟪 ⬛ ⬜ 🟫 🔴 🟠 🟡 🟢 🔵 🟣 ⚫ ⚪ 🟤 🔺 "
+            + "🔻 🔸 🔹 🔶 🔷 🔳 🔲 ▪️ ▫️ ◾ ◽ ◼️ ◻️ 🟠 🔘 🔵 ⚪ 🔴 🕐 🕑 🕒 🕓 🕔 🕕 🕖 🕗 🕘 🕙 🕚 🕛 🕜 🕝 🕞 🕟 🕠 🕡 🕢 🕣 🕤 🕥 "
+            + "🕦 🕧")),
+        Category(name: "Flags", icon: "🚩", emojis: flags)
+    ]
+
+    private static var flags: [String] {
+        var result = ["🏁", "🚩", "🎌", "🏴", "🏳️", "🏳️‍🌈", "🏳️‍⚧️", "🏴‍☠️"]
+        for code in "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW".split(separator: " ") {
+            var flag = ""
+            for letter in code.unicodeScalars {
+                if let scalar = UnicodeScalar(0x1F1E6 + letter.value - 65) {
+                    flag.unicodeScalars.append(scalar)
+                }
+            }
+            result.append(flag)
+        }
+        return result
     }
 }
