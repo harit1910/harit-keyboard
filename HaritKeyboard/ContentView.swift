@@ -116,8 +116,12 @@ struct ContentView: View {
                         }
                     }
                     .onDelete { offsets in
-                        for offset in offsets {
-                            items = ClipboardStore.delete(id: items[offset].id)
+                        // Collect ids first: deleting by offset
+                        // while items shrinks shifts later
+                        // offsets and can index out of bounds.
+                        let ids = offsets.map { items[$0].id }
+                        for id in ids {
+                            items = ClipboardStore.delete(id: id)
                         }
                     }
                 }

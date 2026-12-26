@@ -91,9 +91,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         stopDeleteTimer()
     }
 
+    private var lastEmojiWidth: CGFloat = 0
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        emojiCollection?.collectionViewLayout.invalidateLayout()
+        // Emoji cell size depends on width only. Invalidating on
+        // every layout pass can retrigger layout endlessly, so
+        // only invalidate when the width actually changes.
+        let width = emojiCollection?.bounds.width ?? 0
+        if width > 0, abs(width - lastEmojiWidth) > 0.5 {
+            lastEmojiWidth = width
+            emojiCollection?.collectionViewLayout.invalidateLayout()
+        }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -298,8 +307,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
 
         let rows = letterRows()
-        // Small secondary symbols only on the A row and Z row.
-        // Number row and Q row stay clean (no small symbols).
+        // Small secondary symbols on the A row and Z row, plus
+        // only U , I " O . P ? on the Q row (handled in makeKey).
+        // Number row stays clean (no small symbols).
         keysStack.addArrangedSubview(makeRow(rows[0]))
         keysStack.addArrangedSubview(makeRow(rows[1], showSecondary: true))
 
@@ -433,6 +443,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             }
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
             hold.minimumPressDuration = 0.35
+            // Let the button still receive touchUpInside so
+            // keyTapped can consume longPressFired. With the
+            // default (cancelsTouchesInView = true) the tap is
+            // cancelled, the flag stays set, and the NEXT normal
+            // key tap gets swallowed instead.
+            hold.cancelsTouchesInView = false
             button.addGestureRecognizer(hold)
         }
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
@@ -482,13 +498,25 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began,
-              let button = gesture.view as? KeyButton,
-              let secondary = button.secondary else { return }
-        longPressFired = true
-        feedback()
-        textDocumentProxy.insertText(secondary)
-        updateSuggestions()
+        switch gesture.state {
+        case .began:
+            guard let button = gesture.view as? KeyButton,
+                  let secondary = button.secondary else { return }
+            longPressFired = true
+            feedback()
+            textDocumentProxy.insertText(secondary)
+            updateSuggestions()
+        case .ended, .cancelled, .failed:
+            // If the finger slid off the key, touchUpInside never
+            // fires to consume the flag; clear it shortly after
+            // release so the next tap is not swallowed. 0.25s is
+            // safely before another long-press (0.35s) could set it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                self?.longPressFired = false
+            }
+        default:
+            break
+        }
     }
 
     @objc private func shiftTapped() {
@@ -1226,6 +1254,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let word: String
         let isPrevious: Bool   // word already followed by space(s)
         let trailingSpaces: Int
+        // Punctuation after the word, e.g. "," in "teh,". It must
+        // be deleted and re-inserted around the replacement, or
+        // replaceWord deletes the wrong characters ("teh," would
+        // become "tthe").
+        let trailingPunctuation: String
     }
 
     private func currentWordContext() -> WordContext? {
@@ -1233,9 +1266,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let trailing = before.reversed().prefix { $0 == " " }.count
         let trimmed = String(before.dropLast(trailing))
         guard let last = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).last else { return nil }
-        let word = String(last).trimmingCharacters(in: CharacterSet.punctuationCharacters)
+        let token = String(last)
+        let word = token.trimmingCharacters(in: CharacterSet.punctuationCharacters)
         guard !word.isEmpty else { return nil }
-        return WordContext(word: word, isPrevious: trailing > 0, trailingSpaces: trailing)
+        var trailingPunctuation = ""
+        for character in token.reversed() {
+            let isPunctuation = character.unicodeScalars.allSatisfy {
+                CharacterSet.punctuationCharacters.contains($0)
+            }
+            guard isPunctuation else { break }
+            trailingPunctuation = String(character) + trailingPunctuation
+        }
+        return WordContext(word: word, isPrevious: trailing > 0,
+                           trailingSpaces: trailing,
+                           trailingPunctuation: trailingPunctuation)
     }
 
     private func correction(for word: String) -> String? {
@@ -1245,15 +1289,24 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func replaceWord(_ ctx: WordContext, with replacement: String) {
-        let deleteCount = ctx.word.count + ctx.trailingSpaces
+        // Leading punctuation (e.g. "(" in "(teh") is left in
+        // place; trailing punctuation and spaces are restored.
+        let deleteCount = ctx.word.count + ctx.trailingPunctuation.count
+            + ctx.trailingSpaces
         for _ in 0..<deleteCount { textDocumentProxy.deleteBackward() }
         textDocumentProxy.insertText(replacement)
-        if ctx.isPrevious {
+        if !ctx.trailingPunctuation.isEmpty {
+            textDocumentProxy.insertText(ctx.trailingPunctuation)
+        }
+        if ctx.trailingSpaces > 0 {
             textDocumentProxy.insertText(String(repeating: " ", count: ctx.trailingSpaces))
         }
     }
 
     private func updateSuggestions() {
+        // textDidChange can arrive before buildInterface() has
+        // created the 3 slots; indexing them would crash.
+        guard suggestionButtons.count == 3 else { return }
         // Default: empty bar (never next-word suggestions).
         for b in suggestionButtons {
             b.setTitle(nil, for: .normal)
@@ -1315,10 +1368,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let after = textDocumentProxy.documentContextAfterInput ?? ""
         guard !before.isEmpty || !after.isEmpty else { return }
         let corrected = SpellChecker.correctText(before + after, language: "en_US")
+        // Cursor belongs after the corrected "before" text.
+        // Using -after.count lands wrong when corrections in the
+        // after-text change its length.
+        let correctedBeforeCount = SpellChecker.correctText(before, language: "en_US").count
         for _ in 0..<before.count { textDocumentProxy.deleteBackward() }
         textDocumentProxy.insertText(corrected)
         if !after.isEmpty {
-            textDocumentProxy.adjustTextPosition(byCharacterOffset: -after.count)
+            textDocumentProxy.adjustTextPosition(
+                byCharacterOffset: -(corrected.count - correctedBeforeCount))
         }
         updateSuggestions()
     }
