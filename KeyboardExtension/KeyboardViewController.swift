@@ -43,6 +43,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var emojiTabButtons: [UIButton] = []
     private var selectedEmojiCategory = 0
     private let panelHeader = UIStackView()
+    private let clipboardTabStack = UIStackView()
+    private enum ClipboardTab { case all, pinned }
+    private var clipboardTab: ClipboardTab = .all
     private let panelScroll = UIScrollView()
     private let panelStack = UIStackView()
     private var panelScrollHeight: NSLayoutConstraint!
@@ -193,6 +196,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         panelHeader.isHidden = true
         panelHeader.heightAnchor.constraint(equalToConstant: 44).isActive = true
         rootStack.addArrangedSubview(panelHeader)
+
+        // Clipboard tabs (All copies / Pinned), fixed like the
+        // prototype so they never scroll away or clip.
+        clipboardTabStack.axis = .horizontal
+        clipboardTabStack.spacing = 4
+        clipboardTabStack.alignment = .fill
+        clipboardTabStack.distribution = .fillEqually
+        clipboardTabStack.isLayoutMarginsRelativeArrangement = true
+        clipboardTabStack.layoutMargins = UIEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        clipboardTabStack.backgroundColor = keyColor
+        clipboardTabStack.layer.cornerRadius = 12
+        clipboardTabStack.isHidden = true
+        clipboardTabStack.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        rootStack.addArrangedSubview(clipboardTabStack)
 
         panelScroll.isHidden = true
         panelScroll.backgroundColor = .clear
@@ -702,8 +719,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         panelScroll.isHidden = showKeys || newPanel == .emoji
         let hasHeader = (newPanel == .clipboard || newPanel == .settings || newPanel == .language)
         panelHeader.isHidden = !hasHeader
-        panelScrollHeight.constant = hasHeader ? 201 : 250
+        clipboardTabStack.isHidden = (newPanel != .clipboard)
+        // Keys area is 250: header 44 + spacing 5 + scroll 201.
+        // Clipboard adds tabs 44 + spacing 5, so scroll is 152.
+        panelScrollHeight.constant = newPanel == .clipboard ? 152 : (hasHeader ? 201 : 250)
         view.backgroundColor = bgColor
+        emojiContainer.backgroundColor = bgColor
+        emojiCollection?.backgroundColor = bgColor
+        clipboardTabStack.backgroundColor = keyColor
     }
 
     private func clearPanel() {
@@ -838,17 +861,26 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func buildEmojiContainer() {
-        emojiContainer.backgroundColor = .clear
+        emojiContainer.backgroundColor = bgColor
+        emojiContainer.clipsToBounds = true
 
         let layout = UICollectionViewFlowLayout()
         layout.scrollDirection = .vertical
         layout.minimumInteritemSpacing = 2
         layout.minimumLineSpacing = 2
-        layout.sectionInset = UIEdgeInsets(top: 2, left: 6, bottom: 8, right: 6)
-        layout.headerReferenceSize = CGSize(width: 0, height: 26)
+        layout.sectionInset = UIEdgeInsets(top: 4, left: 6, bottom: 10, right: 6)
+        layout.headerReferenceSize = CGSize(width: 0, height: 34)
+        // Sticky headers with an opaque background: the category
+        // title stays fully visible and sharp at the top instead
+        // of half-scrolling under the suggestion bar (blurred /
+        // clipped look reported on device).
+        layout.sectionHeadersPinToVisibleBounds = true
 
         emojiCollection = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        emojiCollection.backgroundColor = .clear
+        emojiCollection.backgroundColor = bgColor
+        emojiCollection.contentInset = .zero
+        emojiCollection.scrollIndicatorInsets = .zero
+        emojiCollection.clipsToBounds = true
         emojiCollection.dataSource = self
         emojiCollection.delegate = self
         emojiCollection.showsVerticalScrollIndicator = false
@@ -953,14 +985,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
         guard scroll, index < emojiCategories.count,
               !emojiCategories[index].emojis.isEmpty else { return }
-        emojiCollection.scrollToItem(
-            at: IndexPath(item: 0, section: index),
-            at: .top, animated: false)
-        // Nudge so the section header is visible above the first row.
-        let y = max(-emojiCollection.adjustedContentInset.top,
-                    emojiCollection.contentOffset.y - 26)
-        emojiCollection.setContentOffset(
-            CGPoint(x: 0, y: y), animated: false)
+        emojiCollection.layoutIfNeeded()
+        // Scroll exactly to the section header's top so the full
+        // 34pt header is visible (no partial/blurred title).
+        if let attrs = emojiCollection.layoutAttributesForSupplementaryElement(
+            ofKind: UICollectionView.elementKindSectionHeader,
+            at: IndexPath(item: 0, section: index)) {
+            let maxY = max(0, emojiCollection.contentSize.height
+                           - emojiCollection.bounds.height)
+            let y = min(max(0, attrs.frame.minY), maxY)
+            emojiCollection.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+        } else {
+            emojiCollection.scrollToItem(
+                at: IndexPath(item: 0, section: index),
+                at: .top, animated: false)
+        }
     }
 
     // MARK: Emoji collection
@@ -990,6 +1029,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             for: indexPath) as! EmojiHeader
         header.label.text = emojiCategories[indexPath.section].name
         header.label.textColor = isDark ? .lightGray : .darkGray
+        header.backgroundColor = bgColor
+        header.contentView.backgroundColor = bgColor
         return header
     }
 
@@ -1118,11 +1159,41 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         showPanel(.clipboard)
     }
 
+    private func buildClipboardTabs(allCount: Int, pinnedCount: Int) {
+        clipboardTabStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        clipboardTabStack.backgroundColor = keyColor
+        let tabs: [(ClipboardTab, String)] = [
+            (.all, "All copies \(allCount)"),
+            (.pinned, "📌 Pinned \(pinnedCount)")
+        ]
+        for (tab, title) in tabs {
+            let b = UIButton(type: .system)
+            b.setTitle(title, for: .normal)
+            b.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+            let selected = clipboardTab == tab
+            b.backgroundColor = selected ? accent : .clear
+            b.setTitleColor(selected ? .white : textColor, for: .normal)
+            b.layer.cornerRadius = 9
+            b.accessibilityLabel = title
+            b.accessibilityTraits = selected ? [.button, .selected] : [.button]
+            b.addAction(UIAction { [weak self] _ in
+                self?.feedback()
+                self?.clipboardTab = tab
+                self?.buildClipboardPanel()
+            }, for: .touchUpInside)
+            clipboardTabStack.addArrangedSubview(b)
+        }
+    }
+
     private func buildClipboardPanel() {
         clearPanel()
-        let items = ClipboardStore.load()
+        let allItems = ClipboardStore.load()
+        let pinnedItems = allItems.filter { $0.pinned }
+        buildClipboardTabs(allCount: allItems.count,
+                           pinnedCount: pinnedItems.count)
+        let items = clipboardTab == .pinned ? pinnedItems : allItems
         setPanelHeader(title: "Clipboard",
-                       trailingText: "\(items.count)/\(ClipboardStore.maxItems)")
+                       trailingText: "\(allItems.count)/\(ClipboardStore.maxItems)")
 
         if items.isEmpty {
             let card = makePanelCard()
@@ -1144,19 +1215,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             icon.textAlignment = .center
             stack.addArrangedSubview(icon)
             let title = UILabel()
-            title.text = "No copies yet"
+            title.text = clipboardTab == .pinned ? "No pinned copies" : "No copies yet"
             title.font = .systemFont(ofSize: 16, weight: .semibold)
             title.textColor = textColor
             title.textAlignment = .center
             stack.addArrangedSubview(title)
             let subtitle = UILabel()
-            subtitle.text = "Copied text will appear here."
+            subtitle.text = clipboardTab == .pinned ? "Tap the pin on a copy to keep it here." : "Copied text will appear here."
             subtitle.font = .systemFont(ofSize: 13)
             subtitle.textColor = .secondaryLabel
             subtitle.textAlignment = .center
             subtitle.numberOfLines = 2
             stack.addArrangedSubview(subtitle)
-            card.heightAnchor.constraint(equalToConstant: 150).isActive = true
+            card.heightAnchor.constraint(equalToConstant: 140).isActive = true
             panelStack.addArrangedSubview(card)
             return
         }
@@ -1188,6 +1259,25 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             row.addArrangedSubview(text)
 
+            let copy = makePanelIconButton(
+                systemName: "doc.on.doc", tint: accent, label: "Copy again")
+            copy.addAction(UIAction { [weak self, weak copy] _ in
+                self?.feedback()
+                UIPasteboard.general.string = item.text
+                // Do not let checkPasteboard re-add this same copy.
+                Shared.defaults.set(UIPasteboard.general.changeCount,
+                                    forKey: Shared.Key.lastPasteboardChangeCount)
+                copy?.setImage(UIImage(systemName: "checkmark"), for: .normal)
+                copy?.tintColor = .systemGreen
+                copy?.accessibilityLabel = "Copied"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak copy] in
+                    copy?.setImage(UIImage(systemName: "doc.on.doc"), for: .normal)
+                    copy?.tintColor = .systemBlue
+                    copy?.accessibilityLabel = "Copy again"
+                }
+            }, for: .touchUpInside)
+            row.addArrangedSubview(copy)
+
             let pin = makePanelIconButton(
                 systemName: item.pinned ? "pin.fill" : "pin",
                 tint: item.pinned ? .systemOrange : .secondaryLabel,
@@ -1208,7 +1298,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             }, for: .touchUpInside)
             row.addArrangedSubview(del)
 
-            // Text-area tap pastes; pin/delete keep their own tap area.
+            // Text-area tap pastes; copy/pin/delete keep own tap areas.
             let paste = UIButton(type: .system)
             paste.backgroundColor = .clear
             paste.accessibilityLabel = "Paste: \(item.text)"
@@ -1216,7 +1306,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             card.addSubview(paste)
             NSLayoutConstraint.activate([
                 paste.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-                paste.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -100),
+                paste.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -142),
                 paste.topAnchor.constraint(equalTo: card.topAnchor),
                 paste.bottomAnchor.constraint(equalTo: card.bottomAnchor)
             ])
@@ -1404,16 +1494,28 @@ private final class EmojiCell: UICollectionViewCell {
 
 private final class EmojiHeader: UICollectionReusableView {
     let label = UILabel()
+    // Opaque backing so sticky headers never show emojis
+    // bleeding through (the blurred-title look).
+    let contentView = UIView()
     override init(frame: CGRect) {
         super.init(frame: frame)
-        label.font = .systemFont(ofSize: 13, weight: .semibold)
+        clipsToBounds = true
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(contentView)
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.numberOfLines = 1
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.required, for: .vertical)
         label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
+        contentView.addSubview(label)
         NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor),
-            label.topAnchor.constraint(equalTo: topAnchor),
-            label.bottomAnchor.constraint(equalTo: bottomAnchor)
+            contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentView.topAnchor.constraint(equalTo: topAnchor),
+            contentView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            label.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
+            label.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
+            label.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
         ])
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
