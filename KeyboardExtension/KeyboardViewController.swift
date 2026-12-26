@@ -786,16 +786,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return card
     }
 
+    /// Icon-only round action button (copy / pin / delete):
+    /// SF Symbol only, never a text label.
     private func makePanelIconButton(systemName: String, tint: UIColor,
                                      label: String) -> UIButton {
         let b = UIButton(type: .system)
-        b.setImage(UIImage(systemName: systemName), for: .normal)
+        b.setTitle(nil, for: .normal)
+        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+        b.setImage(UIImage(systemName: systemName, withConfiguration: config),
+                   for: .normal)
         b.tintColor = tint
         b.backgroundColor = bgColor
-        b.layer.cornerRadius = 18
+        b.layer.cornerRadius = 20
         b.accessibilityLabel = label
-        b.widthAnchor.constraint(equalToConstant: 36).isActive = true
-        b.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        b.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 40).isActive = true
         b.setContentHuggingPriority(.required, for: .horizontal)
         b.setContentCompressionResistancePriority(.required, for: .horizontal)
         return b
@@ -1267,12 +1272,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 // Do not let checkPasteboard re-add this same copy.
                 Shared.defaults.set(UIPasteboard.general.changeCount,
                                     forKey: Shared.Key.lastPasteboardChangeCount)
-                copy?.setImage(UIImage(systemName: "checkmark"), for: .normal)
+                let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
+                copy?.setImage(UIImage(systemName: "checkmark",
+                                       withConfiguration: config), for: .normal)
                 copy?.tintColor = .systemGreen
                 copy?.accessibilityLabel = "Copied"
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak copy] in
-                    copy?.setImage(UIImage(systemName: "doc.on.doc"), for: .normal)
-                    copy?.tintColor = .systemBlue
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self, weak copy] in
+                    copy?.setImage(UIImage(systemName: "doc.on.doc",
+                                           withConfiguration: config), for: .normal)
+                    copy?.tintColor = self?.accent ?? .systemBlue
                     copy?.accessibilityLabel = "Copy again"
                 }
             }, for: .touchUpInside)
@@ -1306,7 +1314,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             card.addSubview(paste)
             NSLayoutConstraint.activate([
                 paste.leadingAnchor.constraint(equalTo: card.leadingAnchor),
-                paste.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -142),
+                paste.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -154),
                 paste.topAnchor.constraint(equalTo: card.topAnchor),
                 paste.bottomAnchor.constraint(equalTo: card.bottomAnchor)
             ])
