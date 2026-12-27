@@ -23,7 +23,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var panel: Panel = .keys
     private var language: KeyboardLanguage = Shared.selectedLanguage
     private var deleteTimer: Timer?
-    private var pasteboardTimer: Timer?
     private var longPressFired = false
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
@@ -79,18 +78,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         super.viewWillAppear(animated)
         language = Shared.selectedLanguage
         if !Shared.enabledLanguages.contains(language) { language = .english }
-        checkPasteboard()
-        pasteboardTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.checkPasteboard()
-        }
+        // Never read the pasteboard here or on a timer: reading
+        // UIPasteboard.string outside an explicit user action makes
+        // iOS show the "Allow Paste" prompt over and over. The
+        // pasteboard is read only when the user opens the clipboard
+        // panel (clipboardTapped).
         rebuildKeys()
         updateSuggestions()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        pasteboardTimer?.invalidate()
-        pasteboardTimer = nil
         stopDeleteTimer()
     }
 
@@ -1226,7 +1224,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             title.textAlignment = .center
             stack.addArrangedSubview(title)
             let subtitle = UILabel()
-            subtitle.text = clipboardTab == .pinned ? "Tap the pin on a copy to keep it here." : "Copied text will appear here."
+            subtitle.text = clipboardTab == .pinned
+                ? "Tap the pin on a copy to keep it here."
+                : (hasFullAccess
+                    ? "Copied text will appear here."
+                    : "Turn on Allow Full Access for Harit Keyboard in Settings to capture copies.")
             subtitle.font = .systemFont(ofSize: 13)
             subtitle.textColor = .secondaryLabel
             subtitle.textAlignment = .center
@@ -1270,7 +1272,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 self?.feedback()
                 UIPasteboard.general.string = item.text
                 // Do not let checkPasteboard re-add this same copy.
-                Shared.defaults.set(UIPasteboard.general.changeCount,
+                // Extension-local defaults: always persists, even if
+                // the signer stripped the App Group.
+                UserDefaults.standard.set(UIPasteboard.general.changeCount,
                                     forKey: Shared.Key.lastPasteboardChangeCount)
                 let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
                 copy?.setImage(UIImage(systemName: "checkmark",
@@ -1331,18 +1335,34 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
-    /// Picks up newly copied text. Reading the pasteboard from a
-    /// keyboard requires Full Access; without it this simply does
-    /// nothing (string is nil).
+    /// Picks up newly copied text. Called ONLY from clipboardTapped,
+    /// i.e. when the user explicitly opens the clipboard panel.
+    /// Reading UIPasteboard.string at any other time (on appear, on a
+    /// timer, on key press) makes iOS show the "Allow Paste" prompt
+    /// repeatedly, and there is no "Paste from Other Apps" setting on
+    /// this device to silence it. changeCount does not prompt, so it
+    /// gates the single read: same copy = no read = no prompt.
+    /// Trade-off: only the latest copy is captured, on panel open.
     private func checkPasteboard() {
+        // Without Full Access a keyboard cannot read the pasteboard;
+        // don't even try (the read would just return nil).
+        guard hasFullAccess else { return }
         let pasteboard = UIPasteboard.general
         let count = pasteboard.changeCount
-        let last = Shared.defaults.integer(forKey: Shared.Key.lastPasteboardChangeCount)
+        // Extension-local defaults, not the App Group suite: if the
+        // signer stripped the App Group, suite writes may not persist,
+        // the stored count never advances, and every check re-reads
+        // the pasteboard and re-prompts.
+        let last = UserDefaults.standard.integer(
+            forKey: Shared.Key.lastPasteboardChangeCount)
         guard count != last else { return }
-        Shared.defaults.set(count, forKey: Shared.Key.lastPasteboardChangeCount)
+        // Record BEFORE reading: if the user taps "Don't Allow",
+        // string is nil but the count is already stored, so this
+        // same copy never prompts again.
+        UserDefaults.standard.set(count,
+            forKey: Shared.Key.lastPasteboardChangeCount)
         if let text = pasteboard.string, !text.isEmpty {
             ClipboardStore.add(text)
-            if panel == .clipboard { buildClipboardPanel() }
         }
     }
 
