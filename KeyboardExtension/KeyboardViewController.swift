@@ -3,6 +3,26 @@ import UIKit
 final class KeyButton: UIButton {
     var primary: String = ""
     var secondary: String?
+    var normalBackground: UIColor?
+    var highlightedBackground: UIColor?
+    // Immediate pressed look on touch-down (no character preview):
+    // without it the key looks unresponsive until touch-up inserts.
+    override var isHighlighted: Bool {
+        didSet {
+            backgroundColor = isHighlighted
+                ? (highlightedBackground ?? normalBackground)
+                : normalBackground
+        }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Explicit shadow path: without it Core Animation
+        // recomputes the shadow shape from alpha every frame.
+        if layer.shadowOpacity > 0 {
+            layer.shadowPath = UIBezierPath(
+                roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
+        }
+    }
 }
 
 /// Harit Keyboard: Apple-clean design (always-visible number row,
@@ -26,6 +46,27 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var longPressFired = false
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
+    // Cached settings/theme: Shared.* reads probe the App Group
+    // container and defaults suites on EVERY access, which put
+    // file-system work on every key press. Refreshed on appear,
+    // trait change, and in-keyboard toggle instead.
+    private var cachedDark = false
+    private var cachedHaptics = false
+    private var cachedKeySound = false
+    private var cachedAutoCorrect = false
+    private let hapticGenerator = UIImpactFeedbackGenerator(style: .light)
+    private var letterKeyButtons: [KeyButton] = []
+    private var shiftKeyButton: UIButton?
+    private var builtKeysSignature: String?
+    // Spell-check caches + debounce (see scheduleSuggestions).
+    private var suggestionWorkItem: DispatchWorkItem?
+    private var lastSuggestionSignature: String?
+    private var correctCache: [String: Bool] = [:]
+    private var guessesCache: [String: [String]] = [:]
+    private var checkerAvailableCache: [String: Bool] = [:]
+    private static let keyFont = UIFont.systemFont(ofSize: 22)
+    private static let secondaryFont = UIFont.systemFont(ofSize: 10)
+    private static let specialFont = UIFont.systemFont(ofSize: 17)
 
     // MARK: Views
     private let rootStack = UIStackView()
@@ -49,12 +90,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var panelScrollHeight: NSLayoutConstraint!
 
     // MARK: Colours (light / dark from settings or system)
-    private var isDark: Bool {
+    private var isDark: Bool { cachedDark }
+
+    private func refreshCachedSettings() {
         switch Shared.defaults.string(forKey: Shared.Key.theme) ?? "auto" {
-        case "dark": return true
-        case "light": return false
-        default: return traitCollection.userInterfaceStyle == .dark
+        case "dark": cachedDark = true
+        case "light": cachedDark = false
+        default: cachedDark = traitCollection.userInterfaceStyle == .dark
         }
+        cachedHaptics = Shared.hapticsEnabled
+        cachedKeySound = Shared.keySoundEnabled
+        cachedAutoCorrect = Shared.autoCorrectEnabled
     }
     private var bgColor: UIColor { isDark ? UIColor(white: 0.11, alpha: 1) : UIColor(red: 0.82, green: 0.83, blue: 0.86, alpha: 1) }
     private var keyColor: UIColor { isDark ? UIColor(white: 0.30, alpha: 1) : .white }
@@ -67,6 +113,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     override func viewDidLoad() {
         super.viewDidLoad()
         Shared.registerDefaults()
+        refreshCachedSettings()
         if !Shared.enabledLanguages.contains(language) { language = .english }
         buildInterface()
         rebuildKeys()
@@ -82,13 +129,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // iOS show the "Allow Paste" prompt over and over. The
         // pasteboard is read only when the user opens the clipboard
         // panel (clipboardTapped).
-        rebuildKeys()
+        refreshCachedSettings()
+        hapticGenerator.prepare()
+        // Rebuilding ~45 keys on every keyboard open is the
+        // open-lag; only rebuild when language/theme/panel changed.
+        if builtKeysSignature != keysSignature { rebuildKeys() }
+        else { updateShiftAppearance() } // shift reset on disappear
         updateSuggestions()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopDeleteTimer()
+        suggestionWorkItem?.cancel()
         // The extension process/VC is reused between appearances, so
         // reset to the letter keys: reopening straight into the
         // clipboard panel would skip clipboardTapped, checkPasteboard
@@ -115,12 +168,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
-        rebuildKeys()
+        let wasDark = cachedDark
+        refreshCachedSettings()
+        if cachedDark != wasDark { rebuildKeys() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        updateSuggestions()
+        // Fires after every insert/delete on top of the key
+        // handler's own update; debounced so spell-check runs
+        // once, after typing pauses, never blocking the key.
+        scheduleSuggestions()
     }
 
     // MARK: Interface construction
@@ -311,7 +369,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
+    private var keysSignature: String {
+        "\(language.rawValue)|\(cachedDark)|\(panel == .symbols)"
+    }
+
     private func rebuildKeys() {
+        builtKeysSignature = keysSignature
+        lastSuggestionSignature = nil
+        letterKeyButtons = []
+        shiftKeyButton = nil
         view.backgroundColor = bgColor
         keysStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
@@ -343,6 +409,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             title: nil,
             systemImage: shift == .caps ? "capslock.fill" : (shift == .on ? "shift.fill" : "shift"),
             action: #selector(shiftTapped))
+        shiftKeyButton = shiftKey
         let deleteKey = makeSpecialKey(title: nil, systemImage: "delete.left",
                                        action: #selector(deleteTapped))
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
@@ -439,8 +506,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             : def.primary
         button.setTitle(shown, for: .normal)
         button.setTitleColor(textColor, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 22)
+        button.titleLabel?.font = Self.keyFont
         button.backgroundColor = keyColor
+        button.normalBackground = keyColor
+        button.highlightedBackground = isDark
+            ? UIColor(white: 0.42, alpha: 1)
+            : UIColor(red: 0.82, green: 0.83, blue: 0.86, alpha: 1)
+        if language == .english, def.primary.count == 1,
+           def.primary.first?.isLetter == true {
+            letterKeyButtons.append(button)
+        }
         button.layer.cornerRadius = 9
         button.layer.shadowColor = UIColor.black.cgColor
         button.layer.shadowOpacity = 0.18
@@ -453,7 +528,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             if showSecondary || qRowSymbol {
                 let label = UILabel()
                 label.text = secondary
-                label.font = .systemFont(ofSize: 10)
+                label.font = Self.secondaryFont
                 label.textColor = .secondaryLabel
                 label.isUserInteractionEnabled = false
                 label.translatesAutoresizingMaskIntoConstraints = false
@@ -478,15 +553,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func makeSpecialKey(title: String?, systemImage: String?, action: Selector) -> UIButton {
-        let button = UIButton(type: .custom)
+        let button = KeyButton(type: .custom)
         if let title { button.setTitle(title, for: .normal) }
         if let systemImage {
             button.setImage(UIImage(systemName: systemImage), for: .normal)
             button.tintColor = textColor
         }
         button.setTitleColor(textColor, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 17)
+        button.titleLabel?.font = Self.specialFont
         button.backgroundColor = specialKeyColor
+        button.normalBackground = specialKeyColor
+        button.highlightedBackground = isDark
+            ? UIColor(white: 0.42, alpha: 1)
+            : UIColor(red: 0.82, green: 0.83, blue: 0.86, alpha: 1)
         button.layer.cornerRadius = 9
         button.layer.shadowColor = UIColor.black.cgColor
         button.layer.shadowOpacity = 0.18
@@ -499,24 +578,42 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     // MARK: - Key actions
 
     private func feedback() {
-        if Shared.hapticsEnabled {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if cachedHaptics {
+            hapticGenerator.impactOccurred()
+            hapticGenerator.prepare()
         }
-        if Shared.keySoundEnabled {
+        if cachedKeySound {
             UIDevice.current.playInputClick()
         }
     }
 
+    /// Shift change without rebuilding every key: retitle the
+    /// letter keys and swap the shift icon only.
+    private func updateShiftAppearance() {
+        guard language == .english else { return }
+        for button in letterKeyButtons {
+            button.setTitle(shift == .off
+                ? button.primary.lowercased()
+                : button.primary.uppercased(), for: .normal)
+        }
+        shiftKeyButton?.setImage(UIImage(systemName:
+            shift == .caps ? "capslock.fill"
+                : (shift == .on ? "shift.fill" : "shift")), for: .normal)
+    }
+
     @objc private func keyTapped(_ sender: KeyButton) {
         if longPressFired { longPressFired = false; return }
-        feedback()
         var text = sender.primary
+        let resetShift = language == .english && shift == .on
         if language == .english, shift != .off {
             text = text.uppercased()
-            if shift == .on { shift = .off; rebuildKeys() }
         }
+        // Insert first; everything else after, so nothing
+        // (rebuild/spell-check/settings) delays the character.
         textDocumentProxy.insertText(text)
-        updateSuggestions()
+        feedback()
+        if resetShift { shift = .off; updateShiftAppearance() }
+        scheduleSuggestions()
     }
 
     @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
@@ -525,9 +622,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             guard let button = gesture.view as? KeyButton,
                   let secondary = button.secondary else { return }
             longPressFired = true
-            feedback()
             textDocumentProxy.insertText(secondary)
-            updateSuggestions()
+            feedback()
+            scheduleSuggestions()
         case .ended, .cancelled, .failed:
             // If the finger slid off the key, touchUpInside never
             // fires to consume the flag; clear it shortly after
@@ -550,13 +647,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             shift = (shift == .off) ? .on : .off
         }
         lastShiftTap = now
-        rebuildKeys()
+        updateShiftAppearance()
     }
 
     @objc private func deleteTapped() {
-        feedback()
         textDocumentProxy.deleteBackward()
-        updateSuggestions()
+        feedback()
+        scheduleSuggestions()
     }
 
     @objc private func deleteHeld(_ gesture: UILongPressGestureRecognizer) {
@@ -565,7 +662,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             stopDeleteTimer()
             deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                 self?.textDocumentProxy.deleteBackward()
-                self?.updateSuggestions()
+                self?.scheduleSuggestions()
             }
         case .ended, .cancelled, .failed:
             stopDeleteTimer()
@@ -592,7 +689,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             if steps != 0 {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 spaceCursorConsumed += CGFloat(steps) * 8
-                updateSuggestions()
+                scheduleSuggestions()
             }
         case .ended, .cancelled, .failed:
             // No suppress flag: the pan recognizer already has
@@ -606,21 +703,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func spaceTapped() {
-        feedback()
         // Auto-correct the current word on space (English / supported checker).
-        if Shared.autoCorrectEnabled,
+        if cachedAutoCorrect,
            let ctx = currentWordContext(), !ctx.isPrevious,
            let fix = correction(for: ctx.word) {
             replaceWord(ctx, with: fix)
         }
         textDocumentProxy.insertText(" ")
-        updateSuggestions()
+        feedback()
+        scheduleSuggestions()
     }
 
     @objc private func returnTapped() {
-        feedback()
         textDocumentProxy.insertText("\n")
-        updateSuggestions()
+        feedback()
+        scheduleSuggestions()
     }
 
     @objc private func symbolsTapped() {
@@ -770,7 +867,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         abc.addAction(UIAction { [weak self] _ in
             self?.feedback()
             self?.showPanel(.keys)
-            self?.rebuildKeys()
+            self?.updateShiftAppearance()
         }, for: .touchUpInside)
         panelHeader.addArrangedSubview(abc)
     }
@@ -841,7 +938,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func emojiTapped() {
         feedback()
         if panel == .emoji {
-            showPanel(.keys); rebuildKeys(); return
+            showPanel(.keys); updateShiftAppearance(); return
         }
         showPanel(.emoji)
         buildEmojiPanel()
@@ -860,11 +957,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let emojis: [String]
     }
 
+    private var cachedEmojiCategories: [EmojiCategory]?
     private var emojiCategories: [EmojiCategory] {
-        [EmojiCategory(name: "Frequently Used", icon: "🕘", emojis: recentEmojis())]
+        // Cached: this was a computed property rebuilding the
+        // category array and reading recents from defaults for
+        // EVERY cell/header/count query while scrolling.
+        // Refreshed on panel open (buildEmojiPanel), so counts
+        // stay stable while the panel is open.
+        if let cachedEmojiCategories { return cachedEmojiCategories }
+        let categories = [EmojiCategory(name: "Frequently Used", icon: "🕘",
+                                        emojis: recentEmojis())]
             + EmojiData.categories.map {
                 EmojiCategory(name: $0.name, icon: $0.icon, emojis: $0.emojis)
             }
+        cachedEmojiCategories = categories
+        return categories
     }
 
     private func buildEmojiContainer() {
@@ -915,7 +1022,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         abc.addAction(UIAction { [weak self] _ in
             self?.feedback()
             self?.showPanel(.keys)
-            self?.rebuildKeys()
+            self?.updateShiftAppearance()
         }, for: .touchUpInside)
         abc.widthAnchor.constraint(equalToConstant: 52).isActive = true
         bar.addArrangedSubview(abc)
@@ -959,6 +1066,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func buildEmojiPanel() {
+        cachedEmojiCategories = nil
         // Rebuild category tabs (recents count can change selection).
         emojiTabStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         emojiTabButtons = []
@@ -1053,10 +1161,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     func collectionView(_ collectionView: UICollectionView,
                         didSelectItemAt indexPath: IndexPath) {
         let emoji = emojiCategories[indexPath.section].emojis[indexPath.item]
-        feedback()
         textDocumentProxy.insertText(emoji)
+        feedback()
         rememberEmoji(emoji)
-        updateSuggestions()
+        scheduleSuggestions()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -1097,7 +1205,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func settingsTapped() {
         feedback()
         if panel == .settings {
-            showPanel(.keys); rebuildKeys(); return
+            showPanel(.keys); updateShiftAppearance(); return
         }
         buildSettingsPanel()
         showPanel(.settings)
@@ -1145,9 +1253,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let toggle = UISwitch()
         toggle.isOn = isOn
         toggle.setContentHuggingPriority(.required, for: .horizontal)
-        toggle.addAction(UIAction { action in
+        toggle.addAction(UIAction { [weak self] action in
             guard let sender = action.sender as? UISwitch else { return }
             Shared.setBool(sender.isOn, forKey: key)
+            self?.refreshCachedSettings()
         }, for: .valueChanged)
         row.addArrangedSubview(toggle)
         card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
@@ -1159,7 +1268,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func clipboardTapped() {
         feedback()
         if panel == .clipboard {
-            showPanel(.keys); rebuildKeys(); return
+            showPanel(.keys); updateShiftAppearance(); return
         }
         checkPasteboard()
         buildClipboardPanel()
@@ -1330,7 +1439,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 self?.feedback()
                 self?.textDocumentProxy.insertText(item.text)
                 self?.showPanel(.keys)
-                self?.rebuildKeys()
+                self?.updateShiftAppearance()
                 self?.updateSuggestions()
             }, for: .touchUpInside)
 
@@ -1410,10 +1519,48 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                            trailingPunctuation: trailingPunctuation)
     }
 
+    private func checkerAvailable(_ checker: String) -> Bool {
+        if let cached = checkerAvailableCache[checker] { return cached }
+        let available = SpellChecker.checkerAvailable(checker)
+        checkerAvailableCache[checker] = available
+        return available
+    }
+
+    private func isCorrectCached(_ word: String, checker: String) -> Bool {
+        let key = checker + "|" + word
+        if let cached = correctCache[key] { return cached }
+        let correct = SpellChecker.isCorrect(word, language: checker)
+        if correctCache.count > 300 { correctCache.removeAll() }
+        correctCache[key] = correct
+        return correct
+    }
+
+    private func guessesCached(_ word: String, checker: String) -> [String] {
+        let key = checker + "|" + word
+        if let cached = guessesCache[key] { return cached }
+        let guesses = SpellChecker.guesses(for: word, limit: 3, language: checker)
+        if guessesCache.count > 300 { guessesCache.removeAll() }
+        guessesCache[key] = guesses
+        return guesses
+    }
+
     private func correction(for word: String) -> String? {
         guard let checker = language.checkerLanguage,
-              SpellChecker.checkerAvailable(checker) else { return nil }
-        return SpellChecker.bestCorrection(for: word, language: checker)
+              checkerAvailable(checker) else { return nil }
+        return guessesCached(word, checker: checker).first
+    }
+
+    /// Debounced suggestion update: spell-check (UITextChecker)
+    /// is the expensive part of a key press, so it runs once
+    /// ~90ms after typing pauses instead of synchronously on
+    /// every key (twice: key handler + textDidChange).
+    private func scheduleSuggestions() {
+        suggestionWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.updateSuggestions()
+        }
+        suggestionWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
     }
 
     private func replaceWord(_ ctx: WordContext, with replacement: String) {
@@ -1436,19 +1583,31 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // textDidChange can arrive before buildInterface() has
         // created the 3 slots; indexing them would crash.
         guard suggestionButtons.count == 3 else { return }
-        // Default: empty bar (never next-word suggestions).
+        fixAllButton.isHidden = (language != .english)
+        guard let checker = language.checkerLanguage,
+              checkerAvailable(checker),
+              let ctx = currentWordContext() else {
+            lastSuggestionSignature = nil
+            for b in suggestionButtons {
+                b.setTitle(nil, for: .normal)
+                b.isEnabled = false
+                b.backgroundColor = .clear
+            }
+            return
+        }
+        // Same word as last update: bar already correct, skip
+        // the checker and the layout churn entirely.
+        let signature = checker + "|" + ctx.word + "|" + (ctx.isPrevious ? "1" : "0")
+        guard signature != lastSuggestionSignature else { return }
+        lastSuggestionSignature = signature
         for b in suggestionButtons {
             b.setTitle(nil, for: .normal)
             b.isEnabled = false
             b.backgroundColor = .clear
+            b.accessibilityLabel = nil
         }
-        fixAllButton.isHidden = (language != .english)
 
-        guard let checker = language.checkerLanguage,
-              SpellChecker.checkerAvailable(checker),
-              let ctx = currentWordContext() else { return }
-
-        if SpellChecker.isCorrect(ctx.word, language: checker) {
+        if isCorrectCached(ctx.word, checker: checker) {
             // Already correct: show a checkmark, nothing to tap.
             if !ctx.isPrevious {
                 suggestionButtons[1].setTitle("✓ \(ctx.word)", for: .normal)
@@ -1457,7 +1616,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             return
         }
 
-        let guesses = SpellChecker.guesses(for: ctx.word, limit: 3, language: checker)
+        let guesses = guessesCached(ctx.word, checker: checker)
         guard !guesses.isEmpty else { return }
         // Centre slot = best correction (highlighted); sides = alternatives.
         let slots: [(Int, String)] = guesses.count == 1
