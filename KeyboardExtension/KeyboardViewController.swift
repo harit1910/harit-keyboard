@@ -170,7 +170,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         super.traitCollectionDidChange(previous)
         let wasDark = cachedDark
         refreshCachedSettings()
-        if cachedDark != wasDark { rebuildKeys() }
+        // rebuildKeys resets suggestion title colours; repaint the
+        // bar so the centre correction keeps white-on-blue.
+        if cachedDark != wasDark { rebuildKeys(); updateSuggestions() }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -590,11 +592,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// Shift change without rebuilding every key: retitle the
     /// letter keys and swap the shift icon only.
     private func updateShiftAppearance() {
-        guard language == .english else { return }
-        for button in letterKeyButtons {
-            button.setTitle(shift == .off
-                ? button.primary.lowercased()
-                : button.primary.uppercased(), for: .normal)
+        // Icon must toggle in every language; only the letter
+        // retitling is English-only. (Early return here left the
+        // Gujarati/Hindi shift icon stuck after the no-rebuild fix.)
+        if language == .english {
+            for button in letterKeyButtons {
+                button.setTitle(shift == .off
+                    ? button.primary.lowercased()
+                    : button.primary.uppercased(), for: .normal)
+            }
         }
         shiftKeyButton?.setImage(UIImage(systemName:
             shift == .caps ? "capslock.fill"
@@ -725,6 +731,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         panel = (panel == .symbols) ? .keys : .symbols
         showPanel(panel)
         rebuildKeys()
+        updateSuggestions() // repaint bar colours reset by rebuild
     }
 
     // MARK: Language switching
