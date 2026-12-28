@@ -26,7 +26,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var longPressFired = false
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
-    private var suppressNextSpaceTap = false
 
     // MARK: Views
     private let rootStack = UIStackView()
@@ -90,6 +89,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopDeleteTimer()
+        // The extension process/VC is reused between appearances, so
+        // reset to the letter keys: reopening straight into the
+        // clipboard panel would skip clipboardTapped, checkPasteboard
+        // would never run, and a fresh copy would not appear. Shift
+        // and caps lock likewise must not leak into the next app.
+        shift = .off
+        lastShiftTap = .distantPast
+        if panelScrollHeight != nil { showPanel(.keys) }
     }
 
     private var lastEmojiWidth: CGFloat = 0
@@ -588,12 +595,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 updateSuggestions()
             }
         case .ended, .cancelled, .failed:
-            if spaceDragMoved {
-                suppressNextSpaceTap = true
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                    self?.suppressNextSpaceTap = false
-                }
-            }
+            // No suppress flag: the pan recognizer already has
+            // cancelsTouchesInView = true, so the drag's own touch-up
+            // cannot insert a space. A flag here would only swallow
+            // the user's next genuine space tap.
             spaceDragMoved = false
         default:
             break
@@ -601,7 +606,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func spaceTapped() {
-        if suppressNextSpaceTap { suppressNextSpaceTap = false; return }
         feedback()
         // Auto-correct the current word on space (English / supported checker).
         if Shared.autoCorrectEnabled,
@@ -1370,8 +1374,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private struct WordContext {
         let word: String
-        let isPrevious: Bool   // word already followed by space(s)
-        let trailingSpaces: Int
+        let isPrevious: Bool   // word already followed by whitespace
+        // Exact whitespace after the word: spaces, but also Return,
+        // tab or non-breaking space. Counting only spaces made
+        // "teh\n" delete into the word itself ("tthe").
+        let trailingWhitespace: String
         // Punctuation after the word, e.g. "," in "teh,". It must
         // be deleted and re-inserted around the replacement, or
         // replaceWord deletes the wrong characters ("teh," would
@@ -1381,8 +1388,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func currentWordContext() -> WordContext? {
         guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty else { return nil }
-        let trailing = before.reversed().prefix { $0 == " " }.count
-        let trimmed = String(before.dropLast(trailing))
+        let trailingCount = before.reversed().prefix {
+            $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "\u{00A0}"
+        }.count
+        let trailingWhitespace = String(before.suffix(trailingCount))
+        let trimmed = String(before.dropLast(trailingWhitespace.count))
         guard let last = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).last else { return nil }
         let token = String(last)
         let word = token.trimmingCharacters(in: CharacterSet.punctuationCharacters)
@@ -1395,8 +1405,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             guard isPunctuation else { break }
             trailingPunctuation = String(character) + trailingPunctuation
         }
-        return WordContext(word: word, isPrevious: trailing > 0,
-                           trailingSpaces: trailing,
+        return WordContext(word: word, isPrevious: !trailingWhitespace.isEmpty,
+                           trailingWhitespace: trailingWhitespace,
                            trailingPunctuation: trailingPunctuation)
     }
 
@@ -1408,16 +1418,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func replaceWord(_ ctx: WordContext, with replacement: String) {
         // Leading punctuation (e.g. "(" in "(teh") is left in
-        // place; trailing punctuation and spaces are restored.
+        // place; trailing punctuation and whitespace are restored
+        // verbatim, so a Return after the word survives the fix.
         let deleteCount = ctx.word.count + ctx.trailingPunctuation.count
-            + ctx.trailingSpaces
+            + ctx.trailingWhitespace.count
         for _ in 0..<deleteCount { textDocumentProxy.deleteBackward() }
         textDocumentProxy.insertText(replacement)
         if !ctx.trailingPunctuation.isEmpty {
             textDocumentProxy.insertText(ctx.trailingPunctuation)
         }
-        if ctx.trailingSpaces > 0 {
-            textDocumentProxy.insertText(String(repeating: " ", count: ctx.trailingSpaces))
+        if !ctx.trailingWhitespace.isEmpty {
+            textDocumentProxy.insertText(ctx.trailingWhitespace)
         }
     }
 

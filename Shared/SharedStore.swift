@@ -101,12 +101,20 @@ enum Shared {
             Key.keySound: false
         ])
         // One-time migration for existing installs: older builds
-        // defaulted these ON, so force them OFF once in this process's
-        // local defaults. After this, the gear toggles control them.
+        // defaulted these ON, so force them OFF once. The flag is
+        // per-process (app and extension have separate standard
+        // defaults), so whichever process runs second would
+        // otherwise override a gear toggle the user already set,
+        // with a fresh timestamp winning the newest-wins read.
+        // Only force OFF a key that has never been explicitly set.
         let migrationKey = "settings.defaultsOffMigration.v1"
         if !UserDefaults.standard.bool(forKey: migrationKey) {
-            setBool(false, forKey: Key.autoCorrect)
-            setBool(false, forKey: Key.haptics)
+            for key in [Key.autoCorrect, Key.haptics] {
+                let everSet = [defaults, UserDefaults.standard].contains {
+                    $0.double(forKey: key + ".changedAt") != 0
+                }
+                if !everSet { setBool(false, forKey: key) }
+            }
             UserDefaults.standard.set(true, forKey: migrationKey)
         }
     }
