@@ -6,8 +6,17 @@ import UIKit
 /// never next-word prediction.
 enum SpellChecker {
     private static let checker = UITextChecker()
+    // availableLanguages scan was repeated inside every
+    // isCorrect/guesses call (twice per guess, per word in
+    // Fix all). The list does not change while running.
+    private static var availableCache: [String: Bool] = [:]
     static func checkerAvailable(_ language: String) -> Bool {
-        UITextChecker.availableLanguages.contains { $0.hasPrefix(String(language.prefix(2))) }
+        if let cached = availableCache[language] { return cached }
+        let available = UITextChecker.availableLanguages.contains {
+            $0.hasPrefix(String(language.prefix(2)))
+        }
+        availableCache[language] = available
+        return available
     }
 
     /// True when the word is spelled correctly (or is not checkable,
