@@ -58,9 +58,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var letterKeyButtons: [KeyButton] = []
     private var shiftKeyButton: UIButton?
     private var builtKeysSignature: String?
-    // Spell-check caches + debounce (see scheduleSuggestions).
-    private var suggestionWorkItem: DispatchWorkItem?
+    // Spell-check is MINIMUM by design: it never runs while
+    // letters are being typed (that was the keypress lag).
+    // It runs only when a word is completed (space /
+    // punctuation / return) or Fix all is tapped.
     private var lastSuggestionSignature: String?
+    private var suggestionContext: WordContext?
+    private var suggestionReplacements: [String?] = [nil, nil, nil]
+    private var suggestionBarIsPlaceholder = false
     private var correctCache: [String: Bool] = [:]
     private var guessesCache: [String: [String]] = [:]
     private var checkerAvailableCache: [String: Bool] = [:]
@@ -80,6 +85,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var emojiCollection: UICollectionView!
     private let emojiTabStack = UIStackView()
     private var emojiTabButtons: [UIButton] = []
+    private var emojiABCButton: UIButton?
+    private var emojiDeleteButton: UIButton?
     private var selectedEmojiCategory = 0
     private let panelHeader = UIStackView()
     private let clipboardTabStack = UIStackView()
@@ -141,7 +148,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         stopDeleteTimer()
-        suggestionWorkItem?.cancel()
         // The extension process/VC is reused between appearances, so
         // reset to the letter keys: reopening straight into the
         // clipboard panel would skip clipboardTapped, checkPasteboard
@@ -163,6 +169,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if width > 0, abs(width - lastEmojiWidth) > 0.5 {
             lastEmojiWidth = width
             emojiCollection?.collectionViewLayout.invalidateLayout()
+            // First open: the panel was hidden when built, so
+            // the initial scroll offset used a zero/stale width
+            // and headers could land cut. Re-scroll once the
+            // real width is known.
+            if panel == .emoji {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.panel == .emoji else { return }
+                    self.selectEmojiCategory(self.selectedEmojiCategory,
+                                             scroll: true)
+                }
+            }
         }
     }
 
@@ -177,10 +194,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        // Fires after every insert/delete on top of the key
-        // handler's own update; debounced so spell-check runs
-        // once, after typing pauses, never blocking the key.
-        scheduleSuggestions()
+        // Deliberately NO spell-check here: this fires after
+        // every insert/delete, and checking here (even
+        // debounced) was the minor keypress lag. Completed-word
+        // checks are triggered explicitly by space /
+        // punctuation / return / Fix all. A stale correction
+        // can never replace the wrong word: suggestionTapped
+        // validates the stored context before replacing.
     }
 
     // MARK: Interface construction
@@ -199,7 +219,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             rootStack.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -4)
         ])
 
-        // Suggestion bar: 3 spelling slots + Fix all + clipboard button.
+        // Suggestion bar: 3 spelling slots + Fix all + clipboard
+        // + gear. Slots are always VISIBLE cards (background +
+        // border + placeholder text), equal width, so the bar
+        // never looks empty/broken on the left while the fixed
+        // buttons sit on the right.
         suggestionStack.axis = .horizontal
         suggestionStack.spacing = 4
         suggestionStack.distribution = .fill
@@ -209,17 +233,36 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             b.tag = i
             b.titleLabel?.font = .systemFont(ofSize: 16)
             b.titleLabel?.lineBreakMode = .byTruncatingTail
+            b.titleLabel?.adjustsFontSizeToFitWidth = true
+            b.titleLabel?.minimumScaleFactor = 0.7
+            b.contentEdgeInsets = UIEdgeInsets(top: 2, left: 4, bottom: 2, right: 4)
+            b.backgroundColor = keyColor
+            b.layer.cornerRadius = 8
+            b.layer.borderWidth = 0.5
+            b.layer.borderColor = UIColor.separator.cgColor
+            b.layer.masksToBounds = true
             b.setTitleColor(textColor, for: .normal)
+            b.setTitleColor(.secondaryLabel, for: .disabled)
             b.setContentHuggingPriority(.defaultLow, for: .horizontal)
             b.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             b.addTarget(self, action: #selector(suggestionTapped(_:)), for: .touchUpInside)
             suggestionButtons.append(b)
             suggestionStack.addArrangedSubview(b)
-            b.widthAnchor.constraint(equalTo: suggestionButtons[0].widthAnchor).isActive = (i > 0)
+            if i > 0 {
+                b.widthAnchor.constraint(
+                    equalTo: suggestionButtons[0].widthAnchor).isActive = true
+            }
         }
         fixAllButton.setTitle("Fix all", for: .normal)
         fixAllButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        fixAllButton.titleLabel?.adjustsFontSizeToFitWidth = true
+        fixAllButton.titleLabel?.minimumScaleFactor = 0.8
         fixAllButton.setTitleColor(accent, for: .normal)
+        fixAllButton.backgroundColor = keyColor
+        fixAllButton.layer.cornerRadius = 8
+        fixAllButton.layer.borderWidth = 0.5
+        fixAllButton.layer.borderColor = UIColor.separator.cgColor
+        fixAllButton.layer.masksToBounds = true
         fixAllButton.addTarget(self, action: #selector(fixAllTapped), for: .touchUpInside)
         fixAllButton.widthAnchor.constraint(equalToConstant: 56).isActive = true
         fixAllButton.setContentHuggingPriority(.required, for: .horizontal)
@@ -228,6 +271,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
         clipboardButton.setImage(UIImage(systemName: "doc.on.clipboard"), for: .normal)
         clipboardButton.tintColor = accent
+        clipboardButton.backgroundColor = keyColor
+        clipboardButton.layer.cornerRadius = 8
+        clipboardButton.layer.borderWidth = 0.5
+        clipboardButton.layer.borderColor = UIColor.separator.cgColor
+        clipboardButton.layer.masksToBounds = true
         clipboardButton.accessibilityLabel = "Clipboard, last 20 copies"
         clipboardButton.addTarget(self, action: #selector(clipboardTapped), for: .touchUpInside)
         clipboardButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
@@ -237,6 +285,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
         settingsButton.setImage(UIImage(systemName: "gearshape"), for: .normal)
         settingsButton.tintColor = accent
+        settingsButton.backgroundColor = keyColor
+        settingsButton.layer.cornerRadius = 8
+        settingsButton.layer.borderWidth = 0.5
+        settingsButton.layer.borderColor = UIColor.separator.cgColor
+        settingsButton.layer.masksToBounds = true
         settingsButton.accessibilityLabel = "Keyboard settings"
         settingsButton.addTarget(self, action: #selector(settingsTapped), for: .touchUpInside)
         settingsButton.widthAnchor.constraint(equalToConstant: 36).isActive = true
@@ -382,7 +435,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         shiftKeyButton = nil
         view.backgroundColor = bgColor
         keysStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        suggestionButtons.forEach { $0.setTitleColor(textColor, for: .normal) }
+        // Bar card colours follow the theme; updateSuggestions
+        // (called by every rebuild caller) repaints the slots.
+        suggestionBarIsPlaceholder = false
+        lastSuggestionSignature = nil
 
         // Always-visible number row, on the main keyboard and
         // above the 123 symbols page.
@@ -619,7 +675,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         textDocumentProxy.insertText(text)
         feedback()
         if resetShift { shift = .off; updateShiftAppearance() }
-        scheduleSuggestions()
+        // No spell-check while typing letters/digits. Only a
+        // punctuation key completes the word and may check it.
+        if Self.completesWord(text) { updateSuggestions() }
+        else { clearSuggestionsIfNeeded() }
+    }
+
+    /// Punctuation/separators that finish a word. Letters and
+    /// digits never trigger a check.
+    private static func completesWord(_ text: String) -> Bool {
+        guard text.count == 1, let c = text.first else { return false }
+        return ".,!?;:\")]}>…।".contains(c) // no apostrophe: don't
     }
 
     @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
@@ -630,7 +696,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             longPressFired = true
             textDocumentProxy.insertText(secondary)
             feedback()
-            scheduleSuggestions()
+            if Self.completesWord(secondary) { updateSuggestions() }
+            else { clearSuggestionsIfNeeded() }
         case .ended, .cancelled, .failed:
             // If the finger slid off the key, touchUpInside never
             // fires to consume the flag; clear it shortly after
@@ -659,7 +726,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func deleteTapped() {
         textDocumentProxy.deleteBackward()
         feedback()
-        scheduleSuggestions()
+        // Deleting never checks (hold-delete repeats fast);
+        // it only clears a now-stale correction, once.
+        clearSuggestionsIfNeeded()
     }
 
     @objc private func deleteHeld(_ gesture: UILongPressGestureRecognizer) {
@@ -668,7 +737,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             stopDeleteTimer()
             deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
                 self?.textDocumentProxy.deleteBackward()
-                self?.scheduleSuggestions()
+                self?.clearSuggestionsIfNeeded()
             }
         case .ended, .cancelled, .failed:
             stopDeleteTimer()
@@ -695,7 +764,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             if steps != 0 {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 spaceCursorConsumed += CGFloat(steps) * 8
-                scheduleSuggestions()
+                clearSuggestionsIfNeeded()
             }
         case .ended, .cancelled, .failed:
             // No suppress flag: the pan recognizer already has
@@ -717,13 +786,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
         textDocumentProxy.insertText(" ")
         feedback()
-        scheduleSuggestions()
+        // Word is complete now: this is the one check.
+        updateSuggestions()
     }
 
     @objc private func returnTapped() {
         textDocumentProxy.insertText("\n")
         feedback()
-        scheduleSuggestions()
+        updateSuggestions()
     }
 
     @objc private func symbolsTapped() {
@@ -863,10 +933,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         abc.setTitleColor(textColor, for: .normal)
         abc.backgroundColor = keyColor
         abc.layer.cornerRadius = 10
-        abc.layer.shadowColor = UIColor.black.cgColor
-        abc.layer.shadowOpacity = isDark ? 0 : 0.08
-        abc.layer.shadowRadius = 3
-        abc.layer.shadowOffset = CGSize(width: 0, height: 1)
+        abc.layer.borderWidth = 0.5
+        abc.layer.borderColor = UIColor.separator.cgColor
         abc.accessibilityLabel = "Back to keyboard"
         abc.widthAnchor.constraint(equalToConstant: 56).isActive = true
         abc.heightAnchor.constraint(equalToConstant: 36).isActive = true
@@ -884,10 +952,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let card = UIView()
         card.backgroundColor = keyColor
         card.layer.cornerRadius = 12
-        card.layer.shadowColor = UIColor.black.cgColor
-        card.layer.shadowOpacity = isDark ? 0 : 0.07
-        card.layer.shadowRadius = 4
-        card.layer.shadowOffset = CGSize(width: 0, height: 1)
+        // Border, not shadow: shadow rendering on every card
+        // is a scroll-lag source in clipboard/settings panels.
+        card.layer.borderWidth = 0.5
+        card.layer.borderColor = UIColor.separator.cgColor
         card.setContentCompressionResistancePriority(.required, for: .vertical)
         return card
     }
@@ -934,10 +1002,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.setContentCompressionResistancePriority(.required, for: .vertical)
         b.backgroundColor = keyColor
         b.layer.cornerRadius = 12
-        b.layer.shadowColor = UIColor.black.cgColor
-        b.layer.shadowOpacity = isDark ? 0 : 0.07
-        b.layer.shadowRadius = 4
-        b.layer.shadowOffset = CGSize(width: 0, height: 1)
+        b.layer.borderWidth = 0.5
+        b.layer.borderColor = UIColor.separator.cgColor
         b.heightAnchor.constraint(greaterThanOrEqualToConstant: 52).isActive = true
         return b
     }
@@ -972,11 +1038,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // Refreshed on panel open (buildEmojiPanel), so counts
         // stay stable while the panel is open.
         if let cachedEmojiCategories { return cachedEmojiCategories }
-        let categories = [EmojiCategory(name: "Frequently Used", icon: "🕘",
-                                        emojis: recentEmojis())]
-            + EmojiData.categories.map {
-                EmojiCategory(name: $0.name, icon: $0.icon, emojis: $0.emojis)
-            }
+        // No empty Frequently Used section: its header stacked
+        // directly on the Smileys header looked like broken,
+        // overlapping UI. It appears once recents exist.
+        let recents = recentEmojis()
+        var categories: [EmojiCategory] = []
+        if !recents.isEmpty {
+            categories.append(EmojiCategory(name: "Frequently Used",
+                                            icon: "🕘", emojis: recents))
+        }
+        categories += EmojiData.categories.map {
+            EmojiCategory(name: $0.name, icon: $0.icon, emojis: $0.emojis)
+        }
         cachedEmojiCategories = categories
         return categories
     }
@@ -991,11 +1064,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         layout.minimumLineSpacing = 2
         layout.sectionInset = UIEdgeInsets(top: 4, left: 6, bottom: 10, right: 6)
         layout.headerReferenceSize = CGSize(width: 0, height: 34)
-        // Sticky headers with an opaque background: the category
-        // title stays fully visible and sharp at the top instead
-        // of half-scrolling under the suggestion bar (blurred /
-        // clipped look reported on device).
-        layout.sectionHeadersPinToVisibleBounds = true
+        // Headers are NOT sticky: pinned headers overlapped
+        // each other while scrolling (Frequently Used / Smileys
+        // colliding, emojis cut under them). Plain opaque
+        // headers scroll with their section, never overlap.
+        layout.sectionHeadersPinToVisibleBounds = false
 
         emojiCollection = UICollectionView(frame: .zero, collectionViewLayout: layout)
         emojiCollection.backgroundColor = bgColor
@@ -1032,6 +1105,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             self?.updateShiftAppearance()
         }, for: .touchUpInside)
         abc.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        emojiABCButton = abc
         bar.addArrangedSubview(abc)
 
         let tabScroll = UIScrollView()
@@ -1058,6 +1132,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         hold.minimumPressDuration = 0.4
         delete.addGestureRecognizer(hold)
         delete.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        emojiDeleteButton = delete
         bar.addArrangedSubview(delete)
 
         NSLayoutConstraint.activate([
@@ -1074,6 +1149,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func buildEmojiPanel() {
         cachedEmojiCategories = nil
+        // Tab bar was built once; refresh theme colours on open
+        // so a light/dark switch never leaves stale colours.
+        emojiABCButton?.setTitleColor(textColor, for: .normal)
+        emojiDeleteButton?.tintColor = textColor
+        emojiContainer.backgroundColor = bgColor
+        emojiCollection.backgroundColor = bgColor
         // Rebuild category tabs (recents count can change selection).
         emojiTabStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         emojiTabButtons = []
@@ -1091,13 +1172,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             emojiTabStack.addArrangedSubview(b)
             emojiTabButtons.append(b)
         }
-        // Start on Smileys if nothing used yet, like iOS.
-        if selectedEmojiCategory == 0, recentEmojis().isEmpty {
-            selectedEmojiCategory = 1
-        }
+        // Index 0 is Frequently Used when recents exist,
+        // otherwise Smileys. Clamp in case the section list
+        // changed since the last open.
+        selectedEmojiCategory = min(max(0, selectedEmojiCategory),
+                                    max(0, emojiCategories.count - 1))
         emojiCollection.reloadData()
         emojiContainer.layoutIfNeeded()
         selectEmojiCategory(selectedEmojiCategory, scroll: true)
+        // Layout may settle a runloop later (panel was hidden);
+        // re-scroll then so the header is never cut.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.panel == .emoji else { return }
+            self.selectEmojiCategory(self.selectedEmojiCategory, scroll: true)
+        }
     }
 
     private func selectEmojiCategory(_ index: Int, scroll: Bool) {
@@ -1171,11 +1259,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         textDocumentProxy.insertText(emoji)
         feedback()
         rememberEmoji(emoji)
-        scheduleSuggestions()
+        clearSuggestionsIfNeeded()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard scrollView === emojiCollection,
+        guard scrollView === emojiCollection, panel == .emoji,
               let visible = emojiCollection.indexPathsForVisibleItems.min()
         else { return }
         if visible.section != selectedEmojiCategory {
@@ -1557,17 +1645,59 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return guessesCached(word, checker: checker).first
     }
 
-    /// Debounced suggestion update: spell-check (UITextChecker)
-    /// is the expensive part of a key press, so it runs once
-    /// ~90ms after typing pauses instead of synchronously on
-    /// every key (twice: key handler + textDidChange).
-    private func scheduleSuggestions() {
-        suggestionWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            self?.updateSuggestions()
+    // MARK: Suggestion bar rendering
+    //
+    // A keyboard extension cannot red-underline text inside
+    // another app (the host app owns its text view), so the
+    // wrong word is shown red-underlined in the bar itself:
+    // [ teh̲ ] [ the ] [ alternative ]. Tap the wrong word to
+    // keep it, tap a correction to replace it.
+
+    /// Reset one slot to its plain visible-card look.
+    private func resetSlot(_ b: UIButton) {
+        b.setAttributedTitle(nil, for: .normal)
+        b.setTitle(nil, for: .normal)
+        b.isEnabled = false
+        b.backgroundColor = keyColor
+        b.layer.borderWidth = 0.5
+        b.layer.borderColor = UIColor.separator.cgColor
+        b.setTitleColor(textColor, for: .normal)
+        b.setTitleColor(.secondaryLabel, for: .disabled)
+        b.accessibilityLabel = nil
+    }
+
+    /// Empty state: slots stay visible as cards with a
+    /// placeholder, never a blank/uneven left side.
+    private func renderSuggestionPlaceholder() {
+        guard suggestionButtons.count == 3 else { return }
+        suggestionContext = nil
+        suggestionReplacements = [nil, nil, nil]
+        lastSuggestionSignature = nil
+        suggestionBarIsPlaceholder = true
+        // Fix all keeps its slot in every language (dimmed when
+        // unavailable) so the bar layout never jumps.
+        fixAllButton.isEnabled = (language == .english)
+        fixAllButton.alpha = (language == .english) ? 1 : 0.35
+        fixAllButton.backgroundColor = keyColor
+        clipboardButton.backgroundColor = keyColor
+        settingsButton.backgroundColor = keyColor
+        for b in suggestionButtons {
+            resetSlot(b)
+            b.setTitle("—", for: .normal)
         }
-        suggestionWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09, execute: work)
+        if language == .english {
+            suggestionButtons[1].setTitle("After space", for: .normal)
+            suggestionButtons[1].accessibilityLabel =
+                "Spell check shows here after space"
+        }
+    }
+
+    /// Cheap clear used while typing/deleting: no checker, and
+    /// a no-op once the placeholder is already showing, so it
+    /// adds zero work to the keypress path.
+    private func clearSuggestionsIfNeeded() {
+        guard !suggestionBarIsPlaceholder else { return }
+        renderSuggestionPlaceholder()
     }
 
     private func replaceWord(_ ctx: WordContext, with replacement: String) {
@@ -1586,74 +1716,121 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
+    /// Completed-word check ONLY. Callers: space, punctuation,
+    /// return, Fix all, and repaint points (appear / language /
+    /// theme / symbols) where this still refuses to check a
+    /// word that is still being typed.
     private func updateSuggestions() {
-        // textDidChange can arrive before buildInterface() has
-        // created the 3 slots; indexing them would crash.
         guard suggestionButtons.count == 3 else { return }
-        fixAllButton.isHidden = (language != .english)
+        fixAllButton.isEnabled = (language == .english)
+        fixAllButton.alpha = (language == .english) ? 1 : 0.35
         guard let checker = language.checkerLanguage,
               checkerAvailable(checker),
-              let ctx = currentWordContext() else {
-            lastSuggestionSignature = nil
-            for b in suggestionButtons {
-                b.setTitle(nil, for: .normal)
-                b.isEnabled = false
-                b.backgroundColor = .clear
-            }
+              let ctx = currentWordContext(),
+              // The minimum-spell-check rule: a word counts as
+              // written only once whitespace or punctuation
+              // follows it.
+              ctx.isPrevious || !ctx.trailingPunctuation.isEmpty,
+              ctx.word.count > 1,
+              ctx.word.rangeOfCharacter(from: .letters) != nil
+        else {
+            renderSuggestionPlaceholder()
             return
         }
-        // Same word as last update: bar already correct, skip
-        // the checker and the layout churn entirely.
-        let signature = checker + "|" + ctx.word + "|" + (ctx.isPrevious ? "1" : "0")
-        guard signature != lastSuggestionSignature else { return }
+        // Same completed word as last check: skip the checker.
+        let signature = checker + "|" + ctx.word + "|"
+            + ctx.trailingPunctuation + "|" + ctx.trailingWhitespace
+        guard signature != lastSuggestionSignature
+                || suggestionBarIsPlaceholder else { return }
         lastSuggestionSignature = signature
-        for b in suggestionButtons {
-            b.setTitle(nil, for: .normal)
-            b.isEnabled = false
-            b.backgroundColor = .clear
-            b.accessibilityLabel = nil
-        }
+        suggestionContext = ctx
+        suggestionReplacements = [nil, nil, nil]
+        suggestionBarIsPlaceholder = false
+        for b in suggestionButtons { resetSlot(b) }
+        clipboardButton.backgroundColor = keyColor
+        settingsButton.backgroundColor = keyColor
+        fixAllButton.backgroundColor = keyColor
 
         if isCorrectCached(ctx.word, checker: checker) {
-            // Already correct: show a checkmark, nothing to tap.
-            if !ctx.isPrevious {
-                suggestionButtons[1].setTitle("✓ \(ctx.word)", for: .normal)
-                suggestionButtons[1].setTitleColor(.secondaryLabel, for: .normal)
-            }
+            suggestionButtons[0].setTitle("—", for: .normal)
+            suggestionButtons[1].setTitle("✓ \(ctx.word)", for: .normal)
+            suggestionButtons[1].setTitleColor(.secondaryLabel, for: .normal)
+            suggestionButtons[1].setTitleColor(.secondaryLabel, for: .disabled)
+            suggestionButtons[2].setTitle("—", for: .normal)
             return
         }
 
         let guesses = guessesCached(ctx.word, checker: checker)
-        guard !guesses.isEmpty else { return }
-        // Centre slot = best correction (highlighted); sides = alternatives.
-        let slots: [(Int, String)] = guesses.count == 1
-            ? [(1, guesses[0])]
-            : [(0, guesses.count > 1 ? guesses[1] : ""), (1, guesses[0]),
-               (2, guesses.count > 2 ? guesses[2] : "")]
-        for (slot, title) in slots where !title.isEmpty {
-            let b = suggestionButtons[slot]
-            b.setTitle(title, for: .normal)
-            b.isEnabled = true
-            if slot == 1 {
-                b.setTitleColor(.white, for: .normal)
-                b.backgroundColor = accent
-                b.layer.cornerRadius = 8
-                b.layer.masksToBounds = true
-            } else {
-                b.setTitleColor(textColor, for: .normal)
-            }
+        guard !guesses.isEmpty else {
+            // Wrong but no guess: still flag it red-underlined.
+            showWrongWord(ctx.word)
+            suggestionButtons[1].setTitle("No fix", for: .normal)
+            suggestionButtons[2].setTitle("—", for: .normal)
+            return
         }
-        // Stash guesses for tap handling via accessibility labels.
-        for (slot, title) in slots {
-            suggestionButtons[slot].accessibilityLabel = title
+        showWrongWord(ctx.word)
+        // Centre = best correction (highlighted), right = next.
+        let centre = suggestionButtons[1]
+        centre.setTitle(guesses[0], for: .normal)
+        centre.isEnabled = true
+        centre.setTitleColor(.white, for: .normal)
+        centre.backgroundColor = accent
+        centre.layer.borderWidth = 0
+        centre.accessibilityLabel = "Replace \(ctx.word) with \(guesses[0])"
+        suggestionReplacements[1] = guesses[0]
+        if guesses.count > 1 {
+            let right = suggestionButtons[2]
+            right.setTitle(guesses[1], for: .normal)
+            right.isEnabled = true
+            right.setTitleColor(textColor, for: .normal)
+            right.accessibilityLabel = "Replace \(ctx.word) with \(guesses[1])"
+            suggestionReplacements[2] = guesses[1]
+        } else {
+            suggestionButtons[2].setTitle("—", for: .normal)
         }
     }
 
+    /// Left slot: the wrong word, red + underlined, tap to keep.
+    private func showWrongWord(_ word: String) {
+        let b = suggestionButtons[0]
+        b.setTitle(nil, for: .normal)
+        b.setAttributedTitle(NSAttributedString(
+            string: word,
+            attributes: [
+                .foregroundColor: UIColor.systemRed,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .underlineColor: UIColor.systemRed,
+                .font: UIFont.systemFont(ofSize: 16)
+            ]), for: .normal)
+        b.isEnabled = true
+        b.accessibilityLabel = "Keep \(word)"
+    }
+
     @objc private func suggestionTapped(_ sender: UIButton) {
-        guard let replacement = sender.accessibilityLabel, !replacement.isEmpty,
-              let ctx = currentWordContext() else { return }
+        guard let ctx = suggestionContext else { return }
+        // Validate: the document must still end with the exact
+        // completed word we checked (cursor may have moved, or
+        // typing continued). Never replace a different word.
+        guard let now = currentWordContext(),
+              now.word == ctx.word,
+              now.trailingPunctuation == ctx.trailingPunctuation,
+              now.trailingWhitespace == ctx.trailingWhitespace
+        else {
+            renderSuggestionPlaceholder()
+            return
+        }
         feedback()
+        if sender.tag == 0 {
+            // Tap wrong word = keep it as written.
+            renderSuggestionPlaceholder()
+            return
+        }
+        guard sender.tag < suggestionReplacements.count,
+              let replacement = suggestionReplacements[sender.tag]
+        else { return }
         replaceWord(ctx, with: replacement)
+        // Replacement is now the completed word; show its ✓.
+        lastSuggestionSignature = nil
         updateSuggestions()
     }
 
@@ -1673,7 +1850,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             textDocumentProxy.adjustTextPosition(
                 byCharacterOffset: -(corrected.count - correctedBeforeCount))
         }
-        updateSuggestions()
+        // Feedback in the bar; next letter clears it cheaply.
+        renderSuggestionPlaceholder()
+        suggestionBarIsPlaceholder = false
+        suggestionButtons[0].setTitle("—", for: .normal)
+        suggestionButtons[1].setTitle(
+            corrected == before + after ? "✓ Correct" : "✓ Fixed",
+            for: .normal)
+        suggestionButtons[2].setTitle("—", for: .normal)
     }
 }
 
@@ -1681,8 +1865,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
 private final class EmojiCell: UICollectionViewCell {
     let label = UILabel()
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        label.text = nil
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
+        // No shadow/border on cells: plain reused label keeps
+        // emoji scrolling smooth.
+        backgroundColor = .clear
+        contentView.backgroundColor = .clear
         label.font = .systemFont(ofSize: 30)
         label.textAlignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -1702,6 +1894,10 @@ private final class EmojiHeader: UICollectionReusableView {
     // Opaque backing so sticky headers never show emojis
     // bleeding through (the blurred-title look).
     let contentView = UIView()
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        label.text = nil
+    }
     override init(frame: CGRect) {
         super.init(frame: frame)
         clipsToBounds = true
