@@ -718,7 +718,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func shiftTapped() {
         feedback()
         let now = Date()
-        if now.timeIntervalSince(lastShiftTap) < 0.35 {
+        // Caps lock only on a double-tap from shift-on. Any two
+        // quick taps used to enter caps, so turning shift OFF
+        // then quickly back ON (or caps off, then on) wrongly
+        // locked caps instead of giving one capital.
+        if shift == .on, now.timeIntervalSince(lastShiftTap) < 0.35 {
             shift = .caps
         } else {
             shift = (shift == .off) ? .on : .off
@@ -768,7 +772,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             let x = gesture.translation(in: gesture.view).x
             if abs(x) > 24 { spaceDragMoved = true }
             guard spaceDragMoved else { return }
-            let steps = Int((x - spaceCursorConsumed) / 8)
+            // Steps count only travel BEYOND the 24pt threshold:
+            // counting from zero made the cursor jump 3 chars
+            // the moment a drag started.
+            let effective = x > 24 ? x - 24 : (x < -24 ? x + 24 : 0)
+            let steps = Int((effective - spaceCursorConsumed) / 8)
             if steps != 0 {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 spaceCursorConsumed += CGFloat(steps) * 8
