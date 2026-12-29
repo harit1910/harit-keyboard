@@ -88,6 +88,27 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var emojiABCButton: UIButton?
     private var emojiDeleteButton: UIButton?
     private var selectedEmojiCategory = 0
+    // Emoji search (Apple-style): search field on top, tapping it
+    // shows compact letter keys with a live results strip above.
+    private var emojiBottomBar: UIStackView?
+    private var emojiSearchField: UIView?
+    private var emojiSearchLabel: UILabel?
+    private var emojiSearchIcon: UIImageView?
+    private var emojiSearchClearButton: UIButton?
+    private var emojiSearchCancelButton: UIButton?
+    private var emojiSearchKeys: UIStackView?
+    private var emojiNoResultsLabel: UILabel?
+    private var emojiContainerHeight: NSLayoutConstraint?
+    private var emojiCollectionBottomToBar: NSLayoutConstraint?
+    private var emojiCollectionBottomToSearchKeys: NSLayoutConstraint?
+    private var emojiSearchQuery = ""
+    private var emojiSearchTyping = false
+    private var filteredEmojis: [String] = []
+    private var emojiSearchIndex: [(emoji: String, text: String)]?
+    private var emojiSearchIndexBuilding = false
+    private var emojiSearchActive: Bool {
+        emojiSearchTyping || !emojiSearchQuery.isEmpty
+    }
     private let panelHeader = UIStackView()
     private let clipboardTabStack = UIStackView()
     private enum ClipboardTab { case all, pinned }
@@ -173,7 +194,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             // the initial scroll offset used a zero/stale width
             // and headers could land cut. Re-scroll once the
             // real width is known.
-            if panel == .emoji {
+            if panel == .emoji, !emojiSearchActive {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.panel == .emoji else { return }
                     self.selectEmojiCategory(self.selectedEmojiCategory,
@@ -353,7 +374,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
         buildEmojiContainer()
         rootStack.addArrangedSubview(emojiContainer)
-        emojiContainer.heightAnchor.constraint(equalToConstant: 250).isActive = true
+        emojiContainerHeight = emojiContainer.heightAnchor.constraint(equalToConstant: 250)
+        emojiContainerHeight?.isActive = true
         emojiContainer.isHidden = true
 
         // Character preview popup is always OFF (user request).
@@ -905,6 +927,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     // MARK: - Panels (emoji / clipboard / language)
 
     private func showPanel(_ newPanel: Panel) {
+        if newPanel != .emoji, emojiSearchActive {
+            resetEmojiSearch(reload: false)
+        }
         panel = newPanel
         let showKeys = (newPanel == .keys || newPanel == .symbols)
         keysStack.isHidden = !showKeys
@@ -1115,6 +1140,143 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiCollection.translatesAutoresizingMaskIntoConstraints = false
         emojiContainer.addSubview(emojiCollection)
 
+        // Search row: [magnifier Search emoji  x]  Cancel
+        // A custom field (not UITextField): a real text field in a
+        // keyboard extension would fight the host app for focus.
+        // Tapping it shows our own compact letter keys below.
+        let searchRow = UIStackView()
+        searchRow.axis = .horizontal
+        searchRow.spacing = 8
+        searchRow.alignment = .fill
+        searchRow.translatesAutoresizingMaskIntoConstraints = false
+        emojiContainer.addSubview(searchRow)
+
+        let field = UIView()
+        field.backgroundColor = keyColor
+        field.layer.cornerRadius = 10
+        field.layer.borderWidth = 0.5
+        field.layer.borderColor = UIColor.separator.cgColor
+        field.accessibilityLabel = "Search emoji"
+        field.isAccessibilityElement = true
+        field.accessibilityTraits = .button
+        let fieldTap = UITapGestureRecognizer(
+            target: self, action: #selector(emojiSearchFieldTapped))
+        field.addGestureRecognizer(fieldTap)
+        emojiSearchField = field
+        searchRow.addArrangedSubview(field)
+
+        let icon = UIImageView(image: UIImage(systemName: "magnifyingglass"))
+        icon.tintColor = .secondaryLabel
+        icon.contentMode = .scaleAspectFit
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        field.addSubview(icon)
+        emojiSearchIcon = icon
+
+        let searchLabel = UILabel()
+        searchLabel.text = "Search emoji"
+        searchLabel.font = .systemFont(ofSize: 16)
+        searchLabel.textColor = .secondaryLabel
+        searchLabel.lineBreakMode = .byTruncatingTail
+        searchLabel.translatesAutoresizingMaskIntoConstraints = false
+        field.addSubview(searchLabel)
+        emojiSearchLabel = searchLabel
+
+        let clear = UIButton(type: .system)
+        clear.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        clear.tintColor = .secondaryLabel
+        clear.accessibilityLabel = "Clear search"
+        clear.isHidden = true
+        clear.addAction(UIAction { [weak self] _ in
+            self?.emojiSearchClearTapped()
+        }, for: .touchUpInside)
+        clear.translatesAutoresizingMaskIntoConstraints = false
+        field.addSubview(clear)
+        emojiSearchClearButton = clear
+
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: field.leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+            searchLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
+            searchLabel.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            searchLabel.trailingAnchor.constraint(
+                lessThanOrEqualTo: clear.leadingAnchor, constant: -4),
+            clear.trailingAnchor.constraint(equalTo: field.trailingAnchor, constant: -6),
+            clear.centerYAnchor.constraint(equalTo: field.centerYAnchor),
+            clear.widthAnchor.constraint(equalToConstant: 28),
+            clear.heightAnchor.constraint(equalToConstant: 28)
+        ])
+
+        let cancel = UIButton(type: .system)
+        cancel.setTitle("Cancel", for: .normal)
+        cancel.titleLabel?.font = .systemFont(ofSize: 16)
+        cancel.setTitleColor(accent, for: .normal)
+        cancel.isHidden = true
+        cancel.setContentHuggingPriority(.required, for: .horizontal)
+        cancel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        cancel.addAction(UIAction { [weak self] _ in
+            self?.feedback()
+            self?.resetEmojiSearch(reload: true)
+        }, for: .touchUpInside)
+        emojiSearchCancelButton = cancel
+        searchRow.addArrangedSubview(cancel)
+
+        let noResults = UILabel()
+        noResults.text = "No emoji found"
+        noResults.font = .systemFont(ofSize: 15)
+        noResults.textColor = .secondaryLabel
+        noResults.textAlignment = .center
+        noResults.isHidden = true
+        noResults.translatesAutoresizingMaskIntoConstraints = false
+        emojiContainer.addSubview(noResults)
+        emojiNoResultsLabel = noResults
+
+        // Compact letter keys for typing the search query.
+        let searchKeys = UIStackView()
+        searchKeys.axis = .vertical
+        searchKeys.spacing = 6
+        searchKeys.distribution = .fillEqually
+        searchKeys.isHidden = true
+        searchKeys.translatesAutoresizingMaskIntoConstraints = false
+        emojiContainer.addSubview(searchKeys)
+        emojiSearchKeys = searchKeys
+        for rowLetters in ["qwertyuiop", "asdfghjkl", "zxcvbnm"] {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 5
+            row.distribution = .fillEqually
+            for letter in rowLetters {
+                row.addArrangedSubview(makeEmojiSearchKey(
+                    title: String(letter)) { [weak self] in
+                    self?.emojiSearchType(String(letter))
+                })
+            }
+            searchKeys.addArrangedSubview(row)
+        }
+        let searchBottom = UIStackView()
+        searchBottom.axis = .horizontal
+        searchBottom.spacing = 5
+        searchBottom.distribution = .fill
+        let spaceKey = makeEmojiSearchKey(title: "space") { [weak self] in
+            self?.emojiSearchType(" ")
+        }
+        spaceKey.titleLabel?.font = .systemFont(ofSize: 14)
+        let deleteKey = makeEmojiSearchKey(title: nil, systemImage: "delete.left") {
+            [weak self] in self?.emojiSearchDelete()
+        }
+        deleteKey.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        let doneKey = makeEmojiSearchKey(title: "Done") { [weak self] in
+            self?.emojiSearchDone()
+        }
+        doneKey.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        doneKey.setTitleColor(accent, for: .normal)
+        doneKey.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        searchBottom.addArrangedSubview(spaceKey)
+        searchBottom.addArrangedSubview(deleteKey)
+        searchBottom.addArrangedSubview(doneKey)
+        searchKeys.addArrangedSubview(searchBottom)
+
         // Bottom bar: ABC | category tabs | backspace (Apple layout).
         let bar = UIStackView()
         bar.axis = .horizontal
@@ -1122,6 +1284,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         bar.alignment = .fill
         bar.translatesAutoresizingMaskIntoConstraints = false
         emojiContainer.addSubview(bar)
+        emojiBottomBar = bar
 
         let abc = UIButton(type: .system)
         abc.setTitle("ABC", for: .normal)
@@ -1163,20 +1326,63 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiDeleteButton = delete
         bar.addArrangedSubview(delete)
 
+        // Search row on top, grid below it, bottom bar last.
+        // While typing a search, the letter keys replace the
+        // bottom bar and the grid shrinks to a results strip;
+        // the suggestion bar hides and the panel grows by the
+        // same 41pt so total keyboard height never jumps.
+        emojiCollectionBottomToBar = emojiCollection.bottomAnchor
+            .constraint(equalTo: bar.topAnchor)
+        emojiCollectionBottomToSearchKeys = emojiCollection.bottomAnchor
+            .constraint(equalTo: searchKeys.topAnchor, constant: -4)
         NSLayoutConstraint.activate([
+            searchRow.leadingAnchor.constraint(
+                equalTo: emojiContainer.leadingAnchor, constant: 6),
+            searchRow.trailingAnchor.constraint(
+                equalTo: emojiContainer.trailingAnchor, constant: -6),
+            searchRow.topAnchor.constraint(
+                equalTo: emojiContainer.topAnchor, constant: 6),
+            searchRow.heightAnchor.constraint(equalToConstant: 36),
             emojiCollection.leadingAnchor.constraint(equalTo: emojiContainer.leadingAnchor),
             emojiCollection.trailingAnchor.constraint(equalTo: emojiContainer.trailingAnchor),
-            emojiCollection.topAnchor.constraint(equalTo: emojiContainer.topAnchor),
-            emojiCollection.bottomAnchor.constraint(equalTo: bar.topAnchor),
+            emojiCollection.topAnchor.constraint(
+                equalTo: searchRow.bottomAnchor, constant: 4),
             bar.leadingAnchor.constraint(equalTo: emojiContainer.leadingAnchor),
             bar.trailingAnchor.constraint(equalTo: emojiContainer.trailingAnchor),
             bar.bottomAnchor.constraint(equalTo: emojiContainer.bottomAnchor),
-            bar.heightAnchor.constraint(equalToConstant: 44)
+            bar.heightAnchor.constraint(equalToConstant: 44),
+            searchKeys.leadingAnchor.constraint(
+                equalTo: emojiContainer.leadingAnchor, constant: 4),
+            searchKeys.trailingAnchor.constraint(
+                equalTo: emojiContainer.trailingAnchor, constant: -4),
+            searchKeys.bottomAnchor.constraint(
+                equalTo: emojiContainer.bottomAnchor, constant: -6),
+            searchKeys.heightAnchor.constraint(equalToConstant: 162),
+            noResults.centerXAnchor.constraint(
+                equalTo: emojiCollection.centerXAnchor),
+            noResults.centerYAnchor.constraint(
+                equalTo: emojiCollection.centerYAnchor)
         ])
+        emojiCollectionBottomToBar?.isActive = true
     }
 
     private func buildEmojiPanel() {
+        resetEmojiSearch(reload: false)
         cachedEmojiCategories = nil
+        emojiSearchField?.backgroundColor = keyColor
+        // Search keys were built once; refresh theme colours.
+        emojiSearchKeys?.arrangedSubviews.forEach { row in
+            (row as? UIStackView)?.arrangedSubviews.forEach { view in
+                guard let b = view as? KeyButton else { return }
+                b.normalBackground = keyColor
+                b.highlightedBackground = bgColor
+                b.backgroundColor = keyColor
+                b.tintColor = textColor
+                if b.title(for: .normal) != "Done" {
+                    b.setTitleColor(textColor, for: .normal)
+                }
+            }
+        }
         // Tab bar was built once; refresh theme colours on open
         // so a light/dark switch never leaves stale colours.
         emojiABCButton?.setTitleColor(textColor, for: .normal)
@@ -1189,7 +1395,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         for (index, category) in emojiCategories.enumerated() {
             let b = UIButton(type: .system)
             b.setTitle(category.icon, for: .normal)
-            b.titleLabel?.font = .systemFont(ofSize: 19)
+            b.titleLabel?.font = .systemFont(ofSize: 20)
             b.accessibilityLabel = category.name
             b.tag = index
             b.layer.cornerRadius = 8
@@ -1217,6 +1423,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func selectEmojiCategory(_ index: Int, scroll: Bool) {
+        if emojiSearchActive { return }
         selectedEmojiCategory = index
         for (i, b) in emojiTabButtons.enumerated() {
             b.backgroundColor = (i == index) ? keyColor : .clear
@@ -1243,19 +1450,22 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     // MARK: Emoji collection
 
     func numberOfSections(in collectionView: UICollectionView) -> Int {
-        emojiCategories.count
+        emojiSearchActive ? 1 : emojiCategories.count
     }
 
     func collectionView(_ collectionView: UICollectionView,
                         numberOfItemsInSection section: Int) -> Int {
-        emojiCategories[section].emojis.count
+        emojiSearchActive ? filteredEmojis.count
+            : emojiCategories[section].emojis.count
     }
 
     func collectionView(_ collectionView: UICollectionView,
                         cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(
             withReuseIdentifier: "emoji", for: indexPath) as! EmojiCell
-        cell.label.text = emojiCategories[indexPath.section].emojis[indexPath.item]
+        cell.label.text = emojiSearchActive
+            ? filteredEmojis[indexPath.item]
+            : emojiCategories[indexPath.section].emojis[indexPath.item]
         return cell
     }
 
@@ -1265,7 +1475,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let header = collectionView.dequeueReusableSupplementaryView(
             ofKind: kind, withReuseIdentifier: "header",
             for: indexPath) as! EmojiHeader
-        header.label.text = emojiCategories[indexPath.section].name
+        header.label.text = emojiSearchActive
+            ? "" : emojiCategories[indexPath.section].name
         header.label.textColor = isDark ? .lightGray : .darkGray
         header.backgroundColor = bgColor
         header.contentView.backgroundColor = bgColor
@@ -1274,16 +1485,27 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     func collectionView(_ collectionView: UICollectionView,
                         layout collectionViewLayout: UICollectionViewLayout,
+                        referenceSizeForHeaderInSection section: Int) -> CGSize {
+        // No header over search results.
+        emojiSearchActive ? .zero
+            : CGSize(width: collectionView.bounds.width, height: 34)
+    }
+
+    func collectionView(_ collectionView: UICollectionView,
+                        layout collectionViewLayout: UICollectionViewLayout,
                         sizeForItemAt indexPath: IndexPath) -> CGSize {
-        // 8 columns like the Apple emoji keyboard.
-        let available = collectionView.bounds.width - 12 - 7 * 2
-        let side = max(36, floor(available / 8))
-        return CGSize(width: side, height: 44)
+        // 7 columns (was 8) with a bigger glyph, per user ask
+        // for a little bit bigger emojis.
+        let available = collectionView.bounds.width - 12 - 6 * 2
+        let side = max(40, floor(available / 7))
+        return CGSize(width: side, height: 50)
     }
 
     func collectionView(_ collectionView: UICollectionView,
                         didSelectItemAt indexPath: IndexPath) {
-        let emoji = emojiCategories[indexPath.section].emojis[indexPath.item]
+        let emoji = emojiSearchActive
+            ? filteredEmojis[indexPath.item]
+            : emojiCategories[indexPath.section].emojis[indexPath.item]
         textDocumentProxy.insertText(emoji)
         feedback()
         rememberEmoji(emoji)
@@ -1292,6 +1514,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard scrollView === emojiCollection, panel == .emoji,
+              !emojiSearchActive,
               let visible = emojiCollection.indexPathsForVisibleItems.min()
         else { return }
         if visible.section != selectedEmojiCategory {
@@ -1300,6 +1523,214 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 b.backgroundColor = (i == visible.section) ? keyColor : .clear
             }
         }
+    }
+
+
+    // MARK: Emoji search
+    //
+    // Names come from Unicode itself: applyingTransform
+    // (.toUnicodeName) turns a scalar into \\N{GRINNING FACE}.
+    // The index is built once, lazily, on a background queue so
+    // the first tap never hitches, then cached for the session.
+    // A small synonym table covers words people actually type
+    // (happy, love, laugh...) that are not in Unicode names.
+
+    private func makeEmojiSearchKey(
+        title: String?, systemImage: String? = nil,
+        action: @escaping () -> Void) -> UIButton {
+        let b = KeyButton(type: .system)
+        b.setTitle(title, for: .normal)
+        if let systemImage {
+            b.setImage(UIImage(systemName: systemImage), for: .normal)
+        }
+        b.titleLabel?.font = .systemFont(ofSize: 20)
+        b.setTitleColor(textColor, for: .normal)
+        b.tintColor = textColor
+        b.normalBackground = keyColor
+        b.highlightedBackground = bgColor
+        b.backgroundColor = keyColor
+        b.layer.cornerRadius = 8
+        b.layer.borderWidth = 0.5
+        b.layer.borderColor = UIColor.separator.cgColor
+        b.addAction(UIAction { [weak self] _ in
+            self?.feedback()
+            action()
+        }, for: .touchUpInside)
+        return b
+    }
+
+    @objc private func emojiSearchFieldTapped() {
+        feedback()
+        if emojiSearchTyping { return }
+        emojiSearchTyping = true
+        buildEmojiSearchIndexIfNeeded()
+        updateEmojiSearchUI()
+        applyEmojiSearchFilter()
+    }
+
+    private func emojiSearchType(_ text: String) {
+        if text == " ", emojiSearchQuery.isEmpty
+            || emojiSearchQuery.hasSuffix(" ") { return }
+        emojiSearchQuery += text
+        updateEmojiSearchUI()
+        applyEmojiSearchFilter()
+    }
+
+    private func emojiSearchDelete() {
+        guard !emojiSearchQuery.isEmpty else { return }
+        emojiSearchQuery.removeLast()
+        updateEmojiSearchUI()
+        applyEmojiSearchFilter()
+    }
+
+    private func emojiSearchClearTapped() {
+        feedback()
+        if emojiSearchTyping {
+            emojiSearchQuery = ""
+            updateEmojiSearchUI()
+            applyEmojiSearchFilter()
+        } else {
+            resetEmojiSearch(reload: true)
+        }
+    }
+
+    /// Done: hide letter keys, show the full filtered grid.
+    /// With an empty query there is nothing to show, so exit.
+    private func emojiSearchDone() {
+        if emojiSearchQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+            resetEmojiSearch(reload: true)
+            return
+        }
+        emojiSearchTyping = false
+        updateEmojiSearchUI()
+        applyEmojiSearchFilter()
+        emojiCollection.setContentOffset(.zero, animated: false)
+    }
+
+    private func resetEmojiSearch(reload: Bool) {
+        let wasActive = emojiSearchActive
+        emojiSearchTyping = false
+        emojiSearchQuery = ""
+        filteredEmojis = []
+        updateEmojiSearchUI()
+        if reload, wasActive {
+            emojiCollection?.reloadData()
+            selectEmojiCategory(selectedEmojiCategory, scroll: true)
+        }
+    }
+
+    private func updateEmojiSearchUI() {
+        let active = emojiSearchActive
+        emojiSearchCancelButton?.isHidden = !active
+        emojiSearchClearButton?.isHidden = emojiSearchQuery.isEmpty
+        if emojiSearchQuery.isEmpty {
+            emojiSearchLabel?.text = "Search emoji"
+            emojiSearchLabel?.textColor = .secondaryLabel
+        } else {
+            emojiSearchLabel?.text = emojiSearchQuery
+            emojiSearchLabel?.textColor = textColor
+        }
+        emojiSearchKeys?.isHidden = !emojiSearchTyping
+        emojiBottomBar?.isHidden = emojiSearchTyping
+        // Category tabs make no sense over search results.
+        emojiTabButtons.forEach { $0.isEnabled = !active }
+        emojiTabStack.alpha = active ? 0.35 : 1
+        // Typing: suggestion bar hides, panel grows by the same
+        // amount, so the keyboard top edge never jumps.
+        suggestionStack.isHidden = emojiSearchTyping
+        emojiContainerHeight?.constant = emojiSearchTyping ? 291 : 250
+        emojiCollectionBottomToBar?.isActive = !emojiSearchTyping
+        emojiCollectionBottomToSearchKeys?.isActive = emojiSearchTyping
+        emojiNoResultsLabel?.isHidden = !(active
+            && emojiSearchIndex != nil
+            && filteredEmojis.isEmpty
+            && !emojiSearchQuery.trimmingCharacters(
+                in: .whitespaces).isEmpty)
+    }
+
+    private func buildEmojiSearchIndexIfNeeded() {
+        guard emojiSearchIndex == nil, !emojiSearchIndexBuilding else { return }
+        emojiSearchIndexBuilding = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var seen = Set<String>()
+            var index: [(emoji: String, text: String)] = []
+            for category in EmojiData.categories {
+                for emoji in category.emojis where seen.insert(emoji).inserted {
+                    let raw = emoji.applyingTransform(
+                        .toUnicodeName, reverse: false) ?? emoji
+                    let name = raw
+                        .replacingOccurrences(of: "\\N{", with: " ")
+                        .replacingOccurrences(of: "}", with: " ")
+                        .replacingOccurrences(of: "-", with: " ")
+                        .lowercased()
+                    index.append((emoji,
+                                  name + " " + category.name.lowercased()))
+                }
+            }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.emojiSearchIndex = index
+                self.emojiSearchIndexBuilding = false
+                if self.emojiSearchActive { self.applyEmojiSearchFilter() }
+            }
+        }
+    }
+
+    private static let emojiSearchSynonyms: [String: [String]] = [
+        "happy": ["smiling", "grinning", "joy"],
+        "sad": ["crying", "disappointed", "pensive"],
+        "laugh": ["joy", "grinning", "laughing"],
+        "love": ["heart", "kissing", "smiling face with hearts"],
+        "angry": ["angry", "rage", "pouting"],
+        "cry": ["crying", "tear"],
+        "cool": ["sunglasses", "smiling"],
+        "party": ["party", "confetti", "balloon"],
+        "birthday": ["birthday", "cake", "party"],
+        "food": ["food", "pizza", "burger", "hamburger"],
+        "cat": ["cat"], "dog": ["dog"], "fire": ["fire"],
+        "money": ["money", "dollar", "banknote"],
+        "sleep": ["sleep", "sleepy", "zzz"],
+        "sick": ["sick", "mask", "thermometer"],
+        "kiss": ["kiss", "kissing"],
+        "thumbs": ["thumbs"], "ok": ["ok hand", "thumbs up"],
+        "pray": ["folded hands", "pray"],
+        "india": ["india"], "flag": ["flag"],
+        "flower": ["flower", "rose", "blossom"],
+        "star": ["star"], "sun": ["sun"], "moon": ["moon"],
+        "car": ["car", "automobile"], "phone": ["phone", "mobile"],
+        "music": ["music", "musical", "guitar"],
+        "football": ["soccer", "football"],
+        "cricket": ["cricket"], "rain": ["rain", "umbrella"],
+        "snow": ["snow", "snowman"], "hot": ["hot", "fire"],
+        "cold": ["cold", "freezing", "snow"]
+    ]
+
+    private func applyEmojiSearchFilter() {
+        guard emojiSearchActive else { return }
+        let query = emojiSearchQuery
+            .trimmingCharacters(in: .whitespaces).lowercased()
+        if query.isEmpty {
+            // Empty query while typing: recents, else first faces.
+            let recents = recentEmojis()
+            filteredEmojis = recents.isEmpty
+                ? Array(EmojiData.categories.first?.emojis.prefix(48) ?? [])
+                : recents
+        } else if let index = emojiSearchIndex {
+            let tokens = query.split(separator: " ").map(String.init)
+            filteredEmojis = index.filter { entry in
+                tokens.allSatisfy { token in
+                    if entry.text.contains(token)
+                        || entry.emoji == token { return true }
+                    return (Self.emojiSearchSynonyms[token] ?? [])
+                        .contains { entry.text.contains($0) }
+                }
+            }.map(\.emoji)
+        } else {
+            filteredEmojis = [] // index still building; refiltered on ready
+        }
+        emojiCollection.reloadData()
+        emojiCollection.setContentOffset(.zero, animated: false)
+        updateEmojiSearchUI()
     }
 
     private func recentEmojis() -> [String] {
@@ -1918,7 +2349,7 @@ private final class EmojiCell: UICollectionViewCell {
         // emoji scrolling smooth.
         backgroundColor = .clear
         contentView.backgroundColor = .clear
-        label.font = .systemFont(ofSize: 30)
+        label.font = .systemFont(ofSize: 34)
         label.textAlignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(label)
