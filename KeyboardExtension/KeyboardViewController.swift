@@ -221,9 +221,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
         // Suggestion bar: 3 spelling slots + Fix all + clipboard
         // + gear. Slots are always VISIBLE cards (background +
-        // border + placeholder text), equal width, so the bar
-        // never looks empty/broken on the left while the fixed
-        // buttons sit on the right.
+        // border, blank when no correction), equal width, so
+        // the bar layout never jumps while typing.
         suggestionStack.axis = .horizontal
         suggestionStack.spacing = 4
         suggestionStack.distribution = .fill
@@ -674,7 +673,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // (rebuild/spell-check/settings) delays the character.
         textDocumentProxy.insertText(text)
         feedback()
-        if resetShift { shift = .off; updateShiftAppearance() }
+        if resetShift { shift = .off; lastShiftTap = .distantPast; updateShiftAppearance() }
         // No spell-check while typing letters/digits. Only a
         // punctuation key completes the word and may check it.
         if Self.completesWord(text) { updateSuggestions() }
@@ -695,6 +694,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                   let secondary = button.secondary else { return }
             longPressFired = true
             textDocumentProxy.insertText(secondary)
+            if language == .english, shift == .on {
+                shift = .off
+                lastShiftTap = .distantPast
+                updateShiftAppearance()
+            }
             feedback()
             if Self.completesWord(secondary) { updateSuggestions() }
             else { clearSuggestionsIfNeeded() }
@@ -753,24 +757,28 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     @objc private func spacePanned(_ gesture: UIPanGestureRecognizer) {
         // Drag on space bar moves the text cursor, like Apple.
+        // Cursor steps start only after a clear drag (24pt): a
+        // space tap with a small finger slide used to be eaten
+        // by the pan (cancelsTouchesInView) and insert nothing.
         switch gesture.state {
         case .began:
             spaceDragMoved = false
             spaceCursorConsumed = 0
         case .changed:
             let x = gesture.translation(in: gesture.view).x
-            if abs(x) > 10 { spaceDragMoved = true }
+            if abs(x) > 24 { spaceDragMoved = true }
+            guard spaceDragMoved else { return }
             let steps = Int((x - spaceCursorConsumed) / 8)
             if steps != 0 {
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 spaceCursorConsumed += CGFloat(steps) * 8
                 clearSuggestionsIfNeeded()
             }
-        case .ended, .cancelled, .failed:
-            // No suppress flag: the pan recognizer already has
-            // cancelsTouchesInView = true, so the drag's own touch-up
-            // cannot insert a space. A flag here would only swallow
-            // the user's next genuine space tap.
+        case .ended:
+            // Small slide, no cursor step: it was a space tap.
+            if !spaceDragMoved { spaceTapped() }
+            spaceDragMoved = false
+        case .cancelled, .failed:
             spaceDragMoved = false
         default:
             break
@@ -780,6 +788,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func spaceTapped() {
         // Auto-correct the current word on space (English / supported checker).
         if cachedAutoCorrect,
+           (textDocumentProxy.selectedText ?? "").isEmpty,
            let ctx = currentWordContext(), !ctx.isPrevious,
            let fix = correction(for: ctx.word) {
             replaceWord(ctx, with: fix)
@@ -905,6 +914,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         clipboardTabStack.backgroundColor = keyColor
     }
 
+    /// Return from a panel to the letter keys. If the 123 symbols
+    /// page was built before the panel opened, keysStack still
+    /// shows symbol rows while panel says .keys, so ABC looked
+    /// dead for one tap. Rebuild only when the signature differs.
+    private func returnToKeys() {
+        showPanel(.keys)
+        if builtKeysSignature != keysSignature {
+            rebuildKeys()
+            updateSuggestions()
+        }
+        updateShiftAppearance()
+    }
+
     private func clearPanel() {
         panelStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         panelScroll.setContentOffset(.zero, animated: false)
@@ -941,8 +963,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         abc.setContentHuggingPriority(.required, for: .horizontal)
         abc.addAction(UIAction { [weak self] _ in
             self?.feedback()
-            self?.showPanel(.keys)
-            self?.updateShiftAppearance()
+            self?.returnToKeys()
         }, for: .touchUpInside)
         panelHeader.addArrangedSubview(abc)
     }
@@ -1011,7 +1032,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func emojiTapped() {
         feedback()
         if panel == .emoji {
-            showPanel(.keys); updateShiftAppearance(); return
+            returnToKeys(); return
         }
         showPanel(.emoji)
         buildEmojiPanel()
@@ -1101,8 +1122,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         abc.accessibilityLabel = "Back to letters"
         abc.addAction(UIAction { [weak self] _ in
             self?.feedback()
-            self?.showPanel(.keys)
-            self?.updateShiftAppearance()
+            self?.returnToKeys()
         }, for: .touchUpInside)
         abc.widthAnchor.constraint(equalToConstant: 52).isActive = true
         emojiABCButton = abc
@@ -1300,7 +1320,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func settingsTapped() {
         feedback()
         if panel == .settings {
-            showPanel(.keys); updateShiftAppearance(); return
+            returnToKeys(); return
         }
         buildSettingsPanel()
         showPanel(.settings)
@@ -1363,7 +1383,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     @objc private func clipboardTapped() {
         feedback()
         if panel == .clipboard {
-            showPanel(.keys); updateShiftAppearance(); return
+            returnToKeys(); return
         }
         checkPasteboard()
         buildClipboardPanel()
@@ -1533,8 +1553,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             paste.addAction(UIAction { [weak self] _ in
                 self?.feedback()
                 self?.textDocumentProxy.insertText(item.text)
-                self?.showPanel(.keys)
-                self?.updateShiftAppearance()
+                self?.returnToKeys()
                 self?.updateSuggestions()
             }, for: .touchUpInside)
 
@@ -1596,9 +1615,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             $0 == " " || $0 == "\n" || $0 == "\t" || $0 == "\u{00A0}"
         }.count
         let trailingWhitespace = String(before.suffix(trailingCount))
-        let trimmed = String(before.dropLast(trailingWhitespace.count))
-        guard let last = trimmed.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).last else { return nil }
-        let token = String(last)
+        // Scan backwards for the last token only. Splitting the
+        // whole document into every word on each space made the
+        // space key hitch in long messages/notes.
+        let trimmed = before.dropLast(trailingWhitespace.count)
+        var tokenStart = trimmed.endIndex
+        while tokenStart > trimmed.startIndex {
+            let prev = trimmed.index(before: tokenStart)
+            if trimmed[prev].isWhitespace || trimmed[prev].isNewline { break }
+            tokenStart = prev
+        }
+        let token = String(trimmed[tokenStart...])
+        guard !token.isEmpty else { return nil }
         let word = token.trimmingCharacters(in: CharacterSet.punctuationCharacters)
         guard !word.isEmpty else { return nil }
         var trailingPunctuation = ""
@@ -1630,10 +1658,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return correct
     }
 
-    private func guessesCached(_ word: String, checker: String) -> [String] {
+    private func guessesCached(_ word: String, checker: String,
+                               assumeMisspelled: Bool = false) -> [String] {
         let key = checker + "|" + word
         if let cached = guessesCache[key] { return cached }
-        let guesses = SpellChecker.guesses(for: word, limit: 3, language: checker)
+        let guesses = SpellChecker.guesses(for: word, limit: 3, language: checker,
+                                           assumeMisspelled: assumeMisspelled)
         if guessesCache.count > 300 { guessesCache.removeAll() }
         guessesCache[key] = guesses
         return guesses
@@ -1666,8 +1696,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.accessibilityLabel = nil
     }
 
-    /// Empty state: slots stay visible as cards with a
-    /// placeholder, never a blank/uneven left side.
+    /// Empty state: 3 blank empty cards, no placeholder text,
+    /// so the bar stays clean while typing. Corrections fill
+    /// the slots only after a completed word.
     private func renderSuggestionPlaceholder() {
         guard suggestionButtons.count == 3 else { return }
         suggestionContext = nil
@@ -1682,13 +1713,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         clipboardButton.backgroundColor = keyColor
         settingsButton.backgroundColor = keyColor
         for b in suggestionButtons {
-            resetSlot(b)
-            b.setTitle("—", for: .normal)
-        }
-        if language == .english {
-            suggestionButtons[1].setTitle("After space", for: .normal)
-            suggestionButtons[1].accessibilityLabel =
-                "Spell check shows here after space"
+            resetSlot(b) // blank card, no title
         }
     }
 
@@ -1752,20 +1777,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         fixAllButton.backgroundColor = keyColor
 
         if isCorrectCached(ctx.word, checker: checker) {
-            suggestionButtons[0].setTitle("—", for: .normal)
+            suggestionButtons[0].setTitle(nil, for: .normal)
             suggestionButtons[1].setTitle("✓ \(ctx.word)", for: .normal)
             suggestionButtons[1].setTitleColor(.secondaryLabel, for: .normal)
             suggestionButtons[1].setTitleColor(.secondaryLabel, for: .disabled)
-            suggestionButtons[2].setTitle("—", for: .normal)
+            suggestionButtons[2].setTitle(nil, for: .normal)
             return
         }
 
-        let guesses = guessesCached(ctx.word, checker: checker)
+        let guesses = guessesCached(ctx.word, checker: checker, assumeMisspelled: true)
         guard !guesses.isEmpty else {
             // Wrong but no guess: still flag it red-underlined.
             showWrongWord(ctx.word)
             suggestionButtons[1].setTitle("No fix", for: .normal)
-            suggestionButtons[2].setTitle("—", for: .normal)
+            suggestionButtons[2].setTitle(nil, for: .normal)
             return
         }
         showWrongWord(ctx.word)
@@ -1786,7 +1811,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             right.accessibilityLabel = "Replace \(ctx.word) with \(guesses[1])"
             suggestionReplacements[2] = guesses[1]
         } else {
-            suggestionButtons[2].setTitle("—", for: .normal)
+            suggestionButtons[2].setTitle(nil, for: .normal)
         }
     }
 
@@ -1807,6 +1832,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func suggestionTapped(_ sender: UIButton) {
+        // With a selection in the host app, deleteBackward would
+        // delete the selection first and corrupt the text.
+        guard (textDocumentProxy.selectedText ?? "").isEmpty else {
+            renderSuggestionPlaceholder()
+            return
+        }
         guard let ctx = suggestionContext else { return }
         // Validate: the document must still end with the exact
         // completed word we checked (cursor may have moved, or
@@ -1835,6 +1866,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func fixAllTapped() {
+        guard (textDocumentProxy.selectedText ?? "").isEmpty else {
+            renderSuggestionPlaceholder()
+            return
+        }
         feedback()
         let before = textDocumentProxy.documentContextBeforeInput ?? ""
         let after = textDocumentProxy.documentContextAfterInput ?? ""
@@ -1853,11 +1888,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // Feedback in the bar; next letter clears it cheaply.
         renderSuggestionPlaceholder()
         suggestionBarIsPlaceholder = false
-        suggestionButtons[0].setTitle("—", for: .normal)
+        suggestionButtons[0].setTitle(nil, for: .normal)
         suggestionButtons[1].setTitle(
             corrected == before + after ? "✓ Correct" : "✓ Fixed",
             for: .normal)
-        suggestionButtons[2].setTitle("—", for: .normal)
+        suggestionButtons[2].setTitle(nil, for: .normal)
     }
 }
 

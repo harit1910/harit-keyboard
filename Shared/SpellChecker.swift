@@ -32,8 +32,12 @@ enum SpellChecker {
 
     /// Correction guesses for a misspelled word, best first,
     /// with the original capitalisation pattern applied.
-    static func guesses(for word: String, limit: Int = 3, language: String = "en_US") -> [String] {
-        guard word.count > 1, checkerAvailable(language), !isCorrect(word, language: language) else { return [] }
+    static func guesses(for word: String, limit: Int = 3, language: String = "en_US",
+                        assumeMisspelled: Bool = false) -> [String] {
+        // assumeMisspelled: caller already ran isCorrect, so do
+        // not pay for the same checker call again on the space key.
+        guard word.count > 1, checkerAvailable(language),
+              assumeMisspelled || !isCorrect(word, language: language) else { return [] }
         let range = NSRange(location: 0, length: (word as NSString).length)
         let raw = checker.guesses(forWordRange: range, in: word, language: language) ?? []
         var seen = Set<String>()

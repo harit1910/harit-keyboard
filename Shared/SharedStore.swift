@@ -12,7 +12,11 @@ enum Shared {
     /// reach the keyboard. So: probe candidate group IDs derived from the
     /// (possibly rewritten) bundle ID and use the first one iOS actually
     /// gives us a container for.
-    static var resolvedAppGroup: String? {
+    // Computed once per process: bundle ID and entitlements
+    // cannot change while running, and probing containerURL on
+    // every access put file-system work on keyboard open, every
+    // emoji tap, and every panel build.
+    static let resolvedAppGroup: String? = {
         let bundleID = Bundle.main.bundleIdentifier ?? "com.harit.keyboard"
         let base = bundleID.hasSuffix(".extension")
             ? String(bundleID.dropLast(".extension".count)) : bundleID
@@ -27,20 +31,20 @@ enum Shared {
             }
         }
         return nil
-    }
+    }()
 
     static var appGroupAvailable: Bool { resolvedAppGroup != nil }
 
     /// App Group defaults when the entitlement survives signing;
     /// falls back to the process's own defaults so nothing crashes
     /// if a sideload signer strips the App Group.
-    static var defaults: UserDefaults {
+    static let defaults: UserDefaults = {
         if let group = resolvedAppGroup,
            let suite = UserDefaults(suiteName: group) {
             return suite
         }
         return .standard
-    }
+    }()
 
     // MARK: Settings (fresh read, newest write wins)
     //
