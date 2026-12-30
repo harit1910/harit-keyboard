@@ -64,7 +64,7 @@ final class KeyRowStackView: UIStackView {
         // the keyboard, so letters could never be typed and
         // ABC/123 toggled on any tap. Only resolve taps that
         // are inside this row (plus half the row gap).
-        guard point(inside: point, with: event) else { return nil }
+        guard self.point(inside: point, with: event) else { return nil }
         if let hit = super.hitTest(point, with: event), hit !== self,
            hit is UIControl || hit is UIStackView {
             return hit
