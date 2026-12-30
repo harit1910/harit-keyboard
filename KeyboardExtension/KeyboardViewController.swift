@@ -5,33 +5,35 @@ final class KeyButton: UIButton {
     var secondary: String?
     var normalBackground: UIColor?
     var highlightedBackground: UIColor?
-    // Immediate pressed look on touch-down (no character preview):
-    // without it the key looks unresponsive until touch-up inserts.
+    /// Character inserted on touch-down, so a long-press can
+    /// replace exactly it with the secondary symbol.
+    var insertedOnTouchDown: String?
+    /// Extra touch area into dead space beside the key (the
+    /// half-key spacers beside a / l on the 9-key row were a
+    /// dead zone: taps there inserted nothing).
+    var extraHitLeft: CGFloat = 0
+    var extraHitRight: CGFloat = 0
+    // Touch area slightly larger than the drawn key: half the
+    // 5pt inter-key spacing on each side, so a tap in the gap
+    // between keys still lands on a key instead of nothing.
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        // Half the gaps exactly: 5pt horizontal, 9pt vertical.
+        // No dead strip, no overlap stealing a neighbour's tap.
+        let expanded = CGRect(
+            x: -2.5 - extraHitLeft, y: -4.5,
+            width: bounds.width + 5 + extraHitLeft + extraHitRight,
+            height: bounds.height + 9)
+        return expanded.contains(point)
+    }
+    // Immediate pressed look on touch-down (no character preview).
+    // Instant background swap only — no scale animation on keys:
+    // smoothness first, and a scaled-down layer also shrinks the
+    // effective touch area at the key edges.
     override var isHighlighted: Bool {
         didSet {
-            // Background swaps instantly on touch-down (smoothness
-            // first); only a subtle visual scale eases over 120ms
-            // with the Apple curve cubic-bezier(.25,.1,.25,1).
-            // Transform is visual only: no layout, no hit-area or
-            // typing-logic change, and Reduce Motion skips it.
             backgroundColor = isHighlighted
                 ? (highlightedBackground ?? normalBackground)
                 : normalBackground
-            guard !UIAccessibility.isReduceMotionEnabled else {
-                layer.transform = CATransform3DIdentity
-                return
-            }
-            let downScale: CGFloat = bounds.width > 120 ? 0.995 : 0.97
-            let target: CGFloat = isHighlighted ? downScale : 1
-            let from = layer.presentation()?.transform.m11 ?? 1
-            layer.transform = CATransform3DMakeScale(target, target, 1)
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = from
-            scale.toValue = target
-            scale.duration = 0.12
-            scale.timingFunction = CAMediaTimingFunction(
-                controlPoints: 0.25, 0.1, 0.25, 1)
-            layer.add(scale, forKey: "keyPressScale")
         }
     }
     override func layoutSubviews() {
@@ -42,6 +44,50 @@ final class KeyButton: UIButton {
             layer.shadowPath = UIBezierPath(
                 roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         }
+    }
+}
+
+/// Row stack whose hit area extends half the row gap above
+/// and below, so a tap in the gap between rows reaches the
+/// nearest key instead of dying on the stack view frame
+/// (KeyButton.point expansion alone never sees gap points).
+final class KeyRowStackView: UIStackView {
+    var hitExpansionY: CGFloat = 4.5
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        bounds.insetBy(dx: 0, dy: -hitExpansionY).contains(point)
+    }
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let hit = super.hitTest(point, with: event), hit !== self {
+            return hit
+        }
+        // Gap point: nearest key by vertical distance, then x.
+        var best: UIView?
+        var bestDistance = CGFloat.greatestFiniteMagnitude
+        for sub in arrangedSubviews where !sub.isHidden
+            && (sub is UIControl || sub is UIStackView) {
+            let local = convert(point, to: sub)
+            if sub.point(inside: local, with: event) {
+                // Nested stack (emoji-search letters): let it
+                // resolve to its own nearest key.
+                return sub.hitTest(local, with: event) ?? sub
+            }
+            let dy = local.y < 0 ? -local.y
+                : (local.y > sub.bounds.height
+                    ? local.y - sub.bounds.height : 0)
+            let dx = local.x < 0 ? -local.x
+                : (local.x > sub.bounds.width
+                    ? local.x - sub.bounds.width : 0)
+            let distance = dy * 10 + dx
+            if distance < bestDistance {
+                bestDistance = distance
+                best = sub
+            }
+        }
+        if let best, best is UIStackView {
+            return best.hitTest(convert(point, to: best),
+                                with: event) ?? best
+        }
+        return best
     }
 }
 
@@ -64,7 +110,6 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var panel: Panel = .keys
     private var language: KeyboardLanguage = Shared.selectedLanguage
     private var deleteTimer: Timer?
-    private var longPressFired = false
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
     // Cached settings/theme: Shared.* reads probe the App Group
@@ -93,6 +138,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private static let keyFont = UIFont.systemFont(ofSize: 22)
     private static let secondaryFont = UIFont.systemFont(ofSize: 10)
     private static let specialFont = UIFont.systemFont(ofSize: 17)
+    // Slightly taller keys (42 -> 46) with tighter row spacing
+    // (10 -> 9): easier to touch, only +16pt total height.
+    // 5 rows x 46 + 4 gaps x 9 = 266. Every panel matches this
+    // exact height so switching panels never jumps.
+    private static let keyRowHeight: CGFloat = 46
+    private static let keyRowSpacing: CGFloat = 9
+    private static let keysAreaHeight: CGFloat =
+        5 * keyRowHeight + 4 * keyRowSpacing
 
     // MARK: Views
     private let rootStack = UIStackView()
@@ -387,7 +440,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         rootStack.addArrangedSubview(suggestionStack)
 
         keysStack.axis = .vertical
-        keysStack.spacing = 10
+        keysStack.spacing = Self.keyRowSpacing
         rootStack.addArrangedSubview(keysStack)
 
         // Fixed clean header for clipboard / settings / language.
@@ -435,13 +488,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             panelStack.widthAnchor.constraint(equalTo: panelScroll.widthAnchor, constant: -8)
         ])
         rootStack.addArrangedSubview(panelScroll)
-        // Header (44) + spacing (5) + scroll (201) = 250, keys height.
-        panelScrollHeight = panelScroll.heightAnchor.constraint(equalToConstant: 250)
+        // Header (44) + spacing (5) + scroll = keys area height.
+        panelScrollHeight = panelScroll.heightAnchor.constraint(
+            equalToConstant: Self.keysAreaHeight)
         panelScrollHeight.isActive = true
 
         buildEmojiContainer()
         rootStack.addArrangedSubview(emojiContainer)
-        emojiContainerHeight = emojiContainer.heightAnchor.constraint(equalToConstant: 250)
+        emojiContainerHeight = emojiContainer.heightAnchor.constraint(
+            equalToConstant: Self.keysAreaHeight)
         emojiContainerHeight?.isActive = true
         emojiContainer.isHidden = true
 
@@ -606,6 +661,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let symbolsKey = makeSpecialKey(title: symbolsActive ? "ABC" : "123", systemImage: nil,
                                         action: #selector(symbolsTapped))
         symbolsKey.titleLabel?.font = .systemFont(ofSize: 17)
+        symbolsKey.removeTarget(self, action: #selector(symbolsTapped),
+                                for: .touchUpInside)
+        symbolsKey.addTarget(self, action: #selector(symbolsTapped),
+                             for: .touchDown)
         let emojiKey = makeSpecialKey(title: "😊", systemImage: nil, action: #selector(emojiTapped))
         emojiKey.titleLabel?.font = .systemFont(ofSize: 22)
         let emojiHold = UILongPressGestureRecognizer(target: self, action: #selector(languageHeld(_:)))
@@ -628,6 +687,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let returnKey = makeSpecialKey(title: nil, systemImage: "arrow.turn.down.left",
                                        action: #selector(returnTapped))
         returnKey.accessibilityLabel = "Return"
+        returnKey.removeTarget(self, action: #selector(returnTapped),
+                               for: .touchUpInside)
+        returnKey.addTarget(self, action: #selector(returnTapped),
+                            for: .touchDown)
 
         return makeWeightedRow([
             (symbolsKey, 1.25), (emojiKey, 1.0), (languageKey, 1.0),
@@ -640,7 +703,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// so Auto Layout has exactly one solution — no key can balloon or
     /// shrink based on its title's intrinsic size.
     private func makeWeightedRow(_ items: [(UIView, CGFloat)]) -> UIStackView {
-        let row = UIStackView()
+        let row = KeyRowStackView()
         row.axis = .horizontal
         row.spacing = 5
         row.distribution = .fill
@@ -656,14 +719,21 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                     multiplier: weight / referenceWeight).isActive = true
             }
         }
-        row.heightAnchor.constraint(equalToConstant: 42).isActive = true
+        row.heightAnchor.constraint(
+            equalToConstant: Self.keyRowHeight).isActive = true
         return row
     }
 
     private func makeRow(_ defs: [KeyDef], showSecondary: Bool = false) -> UIStackView {
-        var items: [(UIView, CGFloat)] = defs.map { (makeKey($0, showSecondary: showSecondary) as UIView, 1.0) }
+        let keys = defs.map { makeKey($0, showSecondary: showSecondary) }
+        var items: [(UIView, CGFloat)] = keys.map { ($0 as UIView, 1.0) }
         if defs.count == 9 {
             // Centre the 9-key row (a-l) like iOS: half-key spacers.
+            // The spacers are visual only — a / l touch area extends
+            // into them (half a key, ~18pt) so edge taps on a / l
+            // are not swallowed by dead space.
+            keys.first?.extraHitLeft = 18
+            keys.last?.extraHitRight = 18
             items.insert((UIView(), 0.5), at: 0)
             items.append((UIView(), 0.5))
         }
@@ -715,15 +785,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             }
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
             hold.minimumPressDuration = 0.35
-            // Let the button still receive touchUpInside so
-            // keyTapped can consume longPressFired. With the
-            // default (cancelsTouchesInView = true) the tap is
-            // cancelled, the flag stays set, and the NEXT normal
-            // key tap gets swallowed instead.
             hold.cancelsTouchesInView = false
             button.addGestureRecognizer(hold)
         }
-        button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
+        // Insert on touch-DOWN like Apple (shift/delete already
+        // did). Touch-up insertion felt heavy and skipped keys:
+        // a fast tap that slid off the key edge, or the next
+        // finger landing before the previous lifted (rollover,
+        // e.g. a then s), never fired touchUpInside.
+        button.isMultipleTouchEnabled = true
+        button.exclusiveTouch = false
+        button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchDown)
         return button
     }
 
@@ -781,14 +853,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func keyTapped(_ sender: KeyButton) {
-        if longPressFired { longPressFired = false; return }
         var text = sender.primary
         let resetShift = language == .english && shift == .on
+            && text.first?.isLetter == true
         if language == .english, shift != .off {
             text = text.uppercased()
         }
         // Insert first; everything else after, so nothing
         // (rebuild/spell-check/settings) delays the character.
+        sender.insertedOnTouchDown = text
         textDocumentProxy.insertText(text)
         feedback()
         if resetShift { shift = .off; lastShiftTap = .distantPast; updateShiftAppearance() }
@@ -806,31 +879,28 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
-        switch gesture.state {
-        case .began:
-            guard let button = gesture.view as? KeyButton,
-                  let secondary = button.secondary else { return }
-            longPressFired = true
-            textDocumentProxy.insertText(secondary)
-            if language == .english, shift == .on {
-                shift = .off
-                lastShiftTap = .distantPast
-                updateShiftAppearance()
-            }
-            feedback()
-            if Self.completesWord(secondary) { updateSuggestions() }
-            else { clearSuggestionsIfNeeded() }
-        case .ended, .cancelled, .failed:
-            // If the finger slid off the key, touchUpInside never
-            // fires to consume the flag; clear it shortly after
-            // release so the next tap is not swallowed. 0.25s is
-            // safely before another long-press (0.35s) could set it.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.longPressFired = false
-            }
-        default:
-            break
+        guard gesture.state == .began,
+              let button = gesture.view as? KeyButton,
+              let secondary = button.secondary else { return }
+        // The primary already inserted on touch-down; a long
+        // press replaces it with the secondary symbol. Only
+        // delete when the document still ends with exactly that
+        // character — a rollover key in between must not be
+        // deleted instead.
+        guard let primary = button.insertedOnTouchDown,
+              (textDocumentProxy.documentContextBeforeInput ?? "")
+                  .hasSuffix(primary) else {
+            // Rollover/deleted/cursor moved: inserting the
+            // secondary here would leave a stray symbol.
+            button.insertedOnTouchDown = nil
+            return
         }
+        textDocumentProxy.deleteBackward()
+        button.insertedOnTouchDown = nil
+        textDocumentProxy.insertText(secondary)
+        feedback()
+        if Self.completesWord(secondary) { updateSuggestions() }
+        else { clearSuggestionsIfNeeded() }
     }
 
     @objc private func shiftTapped() {
@@ -1028,8 +1098,27 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// so a tap during the slide still works and nothing can be
     /// left invisible if the panel changes mid-animation.
     /// Reduce Motion skips it entirely.
-    private func animatePanelEntrance(_ views: [UIView]) {
+    private var panelEntranceToken = 0
+    private func animatePanelEntrance(
+        _ views: [UIView], blockInteraction: Bool = true,
+        blockDuration: Double = 0.35) {
         guard !UIAccessibility.isReduceMotionEnabled else { return }
+        // Hit-testing follows the model frame, not the sliding
+        // presentation frame, so an entering panel's controls
+        // would be tappable at their final position while still
+        // invisible. Block panel taps until it settles (keys
+        // return is exempt: typing must never wait).
+        if blockInteraction {
+            panelEntranceToken += 1
+            let token = panelEntranceToken
+            let blocked = views.filter { !$0.isHidden }
+            blocked.forEach { $0.isUserInteractionEnabled = false }
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + blockDuration) { [weak self] in
+                guard self?.panelEntranceToken == token else { return }
+                blocked.forEach { $0.isUserInteractionEnabled = true }
+            }
+        }
         for view in views where !view.isHidden {
             let move = CABasicAnimation(
                 keyPath: "transform.translation.y")
@@ -1064,8 +1153,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             fade.toValue = 1
             let group = CAAnimationGroup()
             group.animations = [move, fade]
-            group.duration = 0.45
-            group.beginTime = now + min(Double(index), 6) * 0.03
+            group.duration = 0.35
+            group.beginTime = now + min(Double(index), 4) * 0.025
             group.fillMode = .backwards
             group.timingFunction = CAMediaTimingFunction(
                 controlPoints: 0.22, 1, 0.36, 1)
@@ -1085,9 +1174,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let hasHeader = (newPanel == .clipboard || newPanel == .settings || newPanel == .language)
         panelHeader.isHidden = !hasHeader
         clipboardTabStack.isHidden = (newPanel != .clipboard)
-        // Keys area is 250: header 44 + spacing 5 + scroll 201.
-        // Clipboard adds tabs 44 + spacing 5, so scroll is 152.
-        panelScrollHeight.constant = newPanel == .clipboard ? 152 : (hasHeader ? 201 : 250)
+        // Scroll fills keys area minus header/tabs + spacing,
+        // so total height matches the keys exactly (no jump).
+        panelScrollHeight.constant = newPanel == .clipboard
+            ? Self.keysAreaHeight - 98
+            : (hasHeader ? Self.keysAreaHeight - 49 : Self.keysAreaHeight)
         view.backgroundColor = bgColor
         emojiContainer.backgroundColor = bgColor
         emojiCollection?.backgroundColor = bgColor
@@ -1101,13 +1192,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 animatePanelEntrance([emojiContainer])
             case .clipboard:
                 animatePanelEntrance(
-                    [panelHeader, clipboardTabStack, panelScroll])
+                    [panelHeader, clipboardTabStack, panelScroll],
+                    blockDuration: 0.45)
                 animatePanelCards()
             case .settings, .language:
-                animatePanelEntrance([panelHeader, panelScroll])
+                animatePanelEntrance(
+                    [panelHeader, panelScroll], blockDuration: 0.45)
                 animatePanelCards()
             case .keys:
-                animatePanelEntrance([keysStack])
+                animatePanelEntrance(
+                    [keysStack], blockInteraction: false)
             case .symbols:
                 break
             }
@@ -1460,7 +1554,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiSearchKeyRows = []
         for (rowIndex, rowLetters) in ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
             .enumerated() {
-            let row = UIStackView()
+            let row = KeyRowStackView()
+            row.hitExpansionY = 4
             row.axis = .horizontal
             row.spacing = 5
             row.alignment = .fill
@@ -1512,7 +1607,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             }
             searchKeys.addArrangedSubview(row)
         }
-        let searchBottom = UIStackView()
+        let searchBottom = KeyRowStackView()
+        searchBottom.hitExpansionY = 4
         searchBottom.axis = .horizontal
         searchBottom.spacing = 5
         searchBottom.distribution = .fill
@@ -1641,7 +1737,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 equalTo: emojiContainer.trailingAnchor, constant: -3),
             searchKeys.bottomAnchor.constraint(
                 equalTo: emojiContainer.bottomAnchor, constant: -5),
-            searchKeys.heightAnchor.constraint(equalToConstant: 176),
+            searchKeys.heightAnchor.constraint(equalToConstant: 188),
             skinStrip.centerXAnchor.constraint(
                 equalTo: emojiContainer.centerXAnchor),
             skinStrip.centerYAnchor.constraint(
@@ -2128,7 +2224,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             || (0x1F9B5...0x1F9B6).contains(v) || v == 0x1F9BB
             || v == 0x1F9CF || (0x1F9D1...0x1F9DD).contains(v)
             || (0x1FAF1...0x1FAF6).contains(v)
-        guard supported else { return [] }
+            || v == 0x1F90C || v == 0x1F90F || v == 0x1FAF0
+            || v == 0x1FAC5 || v == 0x1F9CC
+        // Broad ranges above also contain objects/faces with
+        // no tone variants (medal, alien, sunglasses, family):
+        // offering tones there inserts a loose modifier.
+        let unsupported: Set<UInt32> = [
+            0x1F3C5, 0x1F3C6, 0x1F3C8, 0x1F3C9,
+            0x1F46A, 0x1F46B, 0x1F46C, 0x1F46D,
+            0x1F479, 0x1F47A, 0x1F47B, 0x1F47D,
+            0x1F47E, 0x1F47F, 0x1F480, 0x1F484,
+            0x1F576, 0x1F577, 0x1F578, 0x1F579, 0x1F945]
+        guard supported, !unsupported.contains(v) else { return [] }
         // Strip any existing tone / variation selector after
         // the base so variants are built from the plain emoji.
         scalars.removeAll { (0x1F3FB...0x1F3FF).contains($0.value) }
@@ -2300,7 +2407,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // results become one horizontal strip above the search
         // keyboard; Done/Cancel restores the vertical grid.
         suggestionStack.isHidden = emojiSearchTyping
-        emojiContainerHeight?.constant = emojiSearchTyping ? 291 : 250
+        emojiContainerHeight?.constant = emojiSearchTyping
+            ? Self.keysAreaHeight + 41 : Self.keysAreaHeight
         emojiCollectionBottomToBar?.isActive = !emojiSearchTyping
         emojiCollectionBottomToSearchKeys?.isActive = emojiSearchTyping
         if let layout = emojiCollection?.collectionViewLayout
@@ -3142,7 +3250,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // Cursor belongs after the corrected "before" text.
         // Using -after.count lands wrong when corrections in the
         // after-text change its length.
-        let correctedBeforeCount = SpellChecker.correctText(before, language: "en_US").count
+        let correctedBeforeCount = after.isEmpty
+            ? corrected.count
+            : SpellChecker.correctText(before, language: "en_US").count
         for _ in 0..<before.count { textDocumentProxy.deleteBackward() }
         textDocumentProxy.insertText(corrected)
         if !after.isEmpty {
