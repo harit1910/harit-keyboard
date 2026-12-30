@@ -57,7 +57,16 @@ final class KeyRowStackView: UIStackView {
         bounds.insetBy(dx: 0, dy: -hitExpansionY).contains(point)
     }
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        if let hit = super.hitTest(point, with: event), hit !== self {
+        // CRITICAL: parent hit-testing calls this for every row
+        // (bottom row first), even for points far above it.
+        // Without this guard the nearest-key fallback below
+        // returned a bottom-row key for EVERY tap anywhere on
+        // the keyboard, so letters could never be typed and
+        // ABC/123 toggled on any tap. Only resolve taps that
+        // are inside this row (plus half the row gap).
+        guard point(inside: point, with: event) else { return nil }
+        if let hit = super.hitTest(point, with: event), hit !== self,
+           hit is UIControl || hit is UIStackView {
             return hit
         }
         // Gap point: nearest key by vertical distance, then x.
@@ -1098,27 +1107,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// so a tap during the slide still works and nothing can be
     /// left invisible if the panel changes mid-animation.
     /// Reduce Motion skips it entirely.
-    private var panelEntranceToken = 0
     private func animatePanelEntrance(
         _ views: [UIView], blockInteraction: Bool = true,
         blockDuration: Double = 0.35) {
         guard !UIAccessibility.isReduceMotionEnabled else { return }
-        // Hit-testing follows the model frame, not the sliding
-        // presentation frame, so an entering panel's controls
-        // would be tappable at their final position while still
-        // invisible. Block panel taps until it settles (keys
-        // return is exempt: typing must never wait).
-        if blockInteraction {
-            panelEntranceToken += 1
-            let token = panelEntranceToken
-            let blocked = views.filter { !$0.isHidden }
-            blocked.forEach { $0.isUserInteractionEnabled = false }
-            DispatchQueue.main.asyncAfter(
-                deadline: .now() + blockDuration) { [weak self] in
-                guard self?.panelEntranceToken == token else { return }
-                blocked.forEach { $0.isUserInteractionEnabled = true }
-            }
-        }
+        // No tap-blocking: disabling interaction during the
+        // slide risked leaving a panel/keys unresponsive if
+        // panels switched mid-animation. Layer animation only;
+        // taps work immediately at the final position.
         for view in views where !view.isHidden {
             let move = CABasicAnimation(
                 keyPath: "transform.translation.y")
