@@ -794,7 +794,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // finger landing before the previous lifted (rollover,
         // e.g. a then s), never fired touchUpInside.
         button.isMultipleTouchEnabled = true
-        button.exclusiveTouch = false
+        button.isExclusiveTouch = false
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchDown)
         return button
     }
