@@ -10,6 +10,9 @@ enum SpellChecker {
     // isCorrect/guesses call (twice per guess, per word in
     // Fix all). The list does not change while running.
     private static var availableCache: [String: Bool] = [:]
+    // Fix all asks per word; without this cache it re-ran the
+    // checker for every word on every tap.
+    private static var guessesCache: [String: [String]] = [:]
     static func checkerAvailable(_ language: String) -> Bool {
         if let cached = availableCache[language] { return cached }
         let available = UITextChecker.availableLanguages.contains {
@@ -38,6 +41,10 @@ enum SpellChecker {
         // not pay for the same checker call again on the space key.
         guard word.count > 1, checkerAvailable(language),
               assumeMisspelled || !isCorrect(word, language: language) else { return [] }
+        let cacheKey = language + "|" + word
+        if let cached = guessesCache[cacheKey] {
+            return Array(cached.prefix(limit))
+        }
         let range = NSRange(location: 0, length: (word as NSString).length)
         let raw = checker.guesses(forWordRange: range, in: word, language: language) ?? []
         var seen = Set<String>()
@@ -49,9 +56,11 @@ enum SpellChecker {
                 seen.insert(key)
                 result.append(cased)
             }
-            if result.count >= limit { break }
+            if result.count >= max(limit, 3) { break }
         }
-        return result
+        if guessesCache.count > 300 { guessesCache.removeAll() }
+        guessesCache[cacheKey] = result
+        return Array(result.prefix(limit))
     }
 
     static func bestCorrection(for word: String, language: String = "en_US") -> String? {
@@ -72,6 +81,29 @@ enum SpellChecker {
         for match in matches.reversed() {
             let word = ns.substring(with: match.range)
             guard word.count > 1, word != word.uppercased() else { continue }
+            // Never "fix" inside emails/URLs/code: a letter run
+            // touching @ . / _ or a digit on either side is part
+            // of a larger token (gmail.com, harit@gmail, abc123).
+            // A sentence-ending dot (dot + space/end) still fixes.
+            guard let range = Range(match.range, in: text) else { continue }
+            let before: Character? = range.lowerBound > text.startIndex
+                ? text[text.index(before: range.lowerBound)] : nil
+            let after: Character? = range.upperBound < text.endIndex
+                ? text[range.upperBound] : nil
+            if let before,
+               "@._/\\#~".contains(before) || before.isNumber {
+                continue
+            }
+            if let after {
+                if "@_/\\#~".contains(after) || after.isNumber { continue }
+                if after == "." {
+                    let nextIndex = text.index(after: range.upperBound)
+                    if nextIndex < text.endIndex {
+                        let next = text[nextIndex]
+                        if next.isLetter || next.isNumber { continue }
+                    }
+                }
+            }
             if let fix = bestCorrection(for: word, language: language) {
                 result = (result as NSString).replacingCharacters(in: match.range, with: fix)
             }

@@ -74,6 +74,28 @@ enum Shared {
         return best?.value ?? defaultValue
     }
 
+    /// Theme written to both stores with a timestamp, like the
+    /// bool settings, so the in-keyboard gear theme survives a
+    /// stripped App Group. The main-app picker writes only the
+    /// shared suite (no timestamp); a timestamped gear choice
+    /// newer than that wins, otherwise the suite value is used.
+    static var themeValue: String {
+        var best: (value: String, at: Double)?
+        for store in [defaults, UserDefaults.standard] {
+            guard let value = store.string(forKey: Key.theme) else { continue }
+            let at = store.double(forKey: Key.theme + ".changedAt")
+            if best == nil || at >= best!.at { best = (value, at) }
+        }
+        return best?.value ?? "auto"
+    }
+    static func setTheme(_ value: String) {
+        let now = Date().timeIntervalSince1970
+        for store in [defaults, UserDefaults.standard] {
+            store.set(value, forKey: Key.theme)
+            store.set(now, forKey: Key.theme + ".changedAt")
+        }
+    }
+
     static var autoCorrectEnabled: Bool { bool(forKey: Key.autoCorrect, default: false) }
     static var hapticsEnabled: Bool { bool(forKey: Key.haptics, default: false) }
     static var keySoundEnabled: Bool { bool(forKey: Key.keySound, default: false) }
@@ -152,7 +174,11 @@ enum ClipboardStore {
     /// repeating. Pinned items are kept when trimming to the last 20.
     @discardableResult
     static func add(_ rawText: String) -> [ClipboardItem] {
-        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Cap stored length: a huge copy in defaults bloats every
+        // load/save and the panel rebuild.
+        let text = String(rawText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .prefix(20000))
         guard !text.isEmpty else { return load() }
         var items = load()
         let wasPinned = items.first(where: { $0.text == text })?.pinned ?? false
@@ -162,7 +188,8 @@ enum ClipboardStore {
             if let idx = items.lastIndex(where: { !$0.pinned }) {
                 items.remove(at: idx)
             } else {
-                items.removeLast()
+                // All pinned: pinned means keep, even past 20.
+                break
             }
         }
         save(items)

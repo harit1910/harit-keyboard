@@ -138,10 +138,14 @@ struct ContentView: View {
             Form {
                 Section("Appearance") {
                     Picker("Theme", selection: $theme) {
+                        // (onChange below stamps the choice so the
+                        // keyboard gear theme and this picker agree
+                        // on which is newer.)
                         Text("Auto (system)").tag("auto")
                         Text("Light").tag("light")
                         Text("Dark").tag("dark")
                     }
+                    .onChange(of: theme) { Shared.setTheme($0) }
                 }
                 Section("Languages") {
                     Label("English (always on)", systemImage: "checkmark.circle.fill")
@@ -152,12 +156,27 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
                 Section("Typing") {
+                    // Guard: onAppear re-assigning the stored value
+                    // must not write it back with a fresh timestamp,
+                    // which could override a newer gear toggle.
                     Toggle("Auto spell change after space", isOn: $autoCorrect)
-                        .onChange(of: autoCorrect) { Shared.setBool($0, forKey: Shared.Key.autoCorrect) }
+                        .onChange(of: autoCorrect) {
+                            if $0 != Shared.autoCorrectEnabled {
+                                Shared.setBool($0, forKey: Shared.Key.autoCorrect)
+                            }
+                        }
                     Toggle("Haptic touch", isOn: $haptics)
-                        .onChange(of: haptics) { Shared.setBool($0, forKey: Shared.Key.haptics) }
+                        .onChange(of: haptics) {
+                            if $0 != Shared.hapticsEnabled {
+                                Shared.setBool($0, forKey: Shared.Key.haptics)
+                            }
+                        }
                     Toggle("Key click sound", isOn: $keySound)
-                        .onChange(of: keySound) { Shared.setBool($0, forKey: Shared.Key.keySound) }
+                        .onChange(of: keySound) {
+                            if $0 != Shared.keySoundEnabled {
+                                Shared.setBool($0, forKey: Shared.Key.keySound)
+                            }
+                        }
                 }
                 Section {
                     Text(Shared.appGroupAvailable

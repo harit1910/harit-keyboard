@@ -89,6 +89,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var emojiABCButton: UIButton?
     private var emojiDeleteButton: UIButton?
     private var selectedEmojiCategory = 0
+    private var selectedEmojiCategoryName: String?
     // Emoji search (Apple-style): search field on top, tapping it
     // shows compact letter keys with a live results strip above.
     private var emojiBottomBar: UIStackView?
@@ -105,7 +106,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var emojiSearchQuery = ""
     private var emojiSearchTyping = false
     private var filteredEmojis: [String] = []
-    private var emojiSearchIndex: [(emoji: String, text: String)]?
+    private var emojiSearchIndex: [(emoji: String, text: String, words: [String])]?
     private var emojiSearchIndexBuilding = false
     private var emojiSearchActive: Bool {
         emojiSearchTyping || !emojiSearchQuery.isEmpty
@@ -122,7 +123,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var isDark: Bool { cachedDark }
 
     private func refreshCachedSettings() {
-        switch Shared.defaults.string(forKey: Shared.Key.theme) ?? "auto" {
+        switch Shared.themeValue {
         case "dark": cachedDark = true
         case "light": cachedDark = false
         default: cachedDark = traitCollection.userInterfaceStyle == .dark
@@ -152,7 +153,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         language = Shared.selectedLanguage
-        if !Shared.enabledLanguages.contains(language) { language = .english }
+        if !Shared.enabledLanguages.contains(language) {
+            language = .english
+            Shared.selectedLanguage = .english
+        }
         // Never read the pasteboard here or on a timer: reading
         // UIPasteboard.string outside an explicit user action makes
         // iOS show the "Allow Paste" prompt over and over. The
@@ -217,6 +221,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if cachedDark != wasDark {
             rebuildKeys(); updateSuggestions()
             refreshEmojiPanelColours(); updateEmojiSearchUI()
+            // Open panel cards/header were built in the old theme.
+            switch panel {
+            case .clipboard: buildClipboardPanel(preserveScroll: true)
+            case .settings: buildSettingsPanel()
+            case .language: buildLanguagePanel()
+            default: break
+            }
         }
     }
 
@@ -473,9 +484,28 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         keysStack.addArrangedSubview(makeRow(numberRowDefs()))
 
         if panel == .symbols {
-            for row in symbolRows() {
+            let rows = symbolRows()
+            for row in rows.dropLast() {
                 keysStack.addArrangedSubview(makeRow(row.map { (primary: $0, secondary: nil) }))
             }
+            // Third row gets a delete key (Apple symbols page has
+            // one); without it symbols could not be deleted
+            // without going back to ABC first.
+            var items: [(UIView, CGFloat)] = (rows.last ?? []).map {
+                (makeKey((primary: $0, secondary: nil)) as UIView, 1.0)
+            }
+            let deleteKey = makeSpecialKey(title: nil, systemImage: "delete.left",
+                                           action: #selector(deleteTapped))
+            deleteKey.removeTarget(self, action: #selector(deleteTapped),
+                                   for: .touchUpInside)
+            deleteKey.addTarget(self, action: #selector(deleteTapped),
+                                for: .touchDown)
+            let hold = UILongPressGestureRecognizer(
+                target: self, action: #selector(deleteHeld(_:)))
+            hold.minimumPressDuration = 0.4
+            deleteKey.addGestureRecognizer(hold)
+            items.append((deleteKey, 1.5))
+            keysStack.addArrangedSubview(makeWeightedRow(items))
             keysStack.addArrangedSubview(bottomRow(symbolsActive: true))
             return
         }
@@ -496,8 +526,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             systemImage: shift == .caps ? "capslock.fill" : (shift == .on ? "shift.fill" : "shift"),
             action: #selector(shiftTapped))
         shiftKeyButton = shiftKey
+        // Shift/delete act on touch-DOWN like Apple; waiting for
+        // release felt like keypress delay.
+        shiftKey.removeTarget(self, action: #selector(shiftTapped),
+                              for: .touchUpInside)
+        shiftKey.addTarget(self, action: #selector(shiftTapped),
+                           for: .touchDown)
         let deleteKey = makeSpecialKey(title: nil, systemImage: "delete.left",
                                        action: #selector(deleteTapped))
+        deleteKey.removeTarget(self, action: #selector(deleteTapped),
+                               for: .touchUpInside)
+        deleteKey.addTarget(self, action: #selector(deleteTapped),
+                            for: .touchDown)
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
         hold.minimumPressDuration = 0.4
         deleteKey.addGestureRecognizer(hold)
@@ -713,7 +753,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// digits never trigger a check.
     private static func completesWord(_ text: String) -> Bool {
         guard text.count == 1, let c = text.first else { return false }
-        return ".,!?;:\")]}>…।".contains(c) // no apostrophe: don't
+        return ".,!?;:\")]}>…।/-".contains(c) // no apostrophe: don't
     }
 
     @objc private func keyHeld(_ gesture: UILongPressGestureRecognizer) {
@@ -1108,8 +1148,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             categories.append(EmojiCategory(name: "Frequently Used",
                                             icon: "🕘", emojis: recents))
         }
-        categories += EmojiData.categories.map {
-            EmojiCategory(name: $0.name, icon: $0.icon, emojis: $0.emojis)
+        categories += EmojiData.categories.map { category in
+            // Source lists contain duplicates (Symbols/Food);
+            // showing the same emoji twice looks broken.
+            var seen = Set<String>()
+            let unique = category.emojis.filter { seen.insert($0).inserted }
+            return EmojiCategory(name: category.name, icon: category.icon,
+                                 emojis: unique)
         }
         cachedEmojiCategories = categories
         return categories
@@ -1285,6 +1330,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         doneKey.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         doneKey.setTitleColor(accent, for: .normal)
         doneKey.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        let searchDeleteHold = UILongPressGestureRecognizer(
+            target: self, action: #selector(emojiSearchDeleteHeld(_:)))
+        searchDeleteHold.minimumPressDuration = 0.4
+        deleteKey.addGestureRecognizer(searchDeleteHold)
         searchBottom.addArrangedSubview(spaceKey)
         searchBottom.addArrangedSubview(deleteKey)
         searchBottom.addArrangedSubview(doneKey)
@@ -1331,7 +1380,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         delete.setImage(UIImage(systemName: "delete.left"), for: .normal)
         delete.tintColor = textColor
         delete.accessibilityLabel = "Delete"
-        delete.addTarget(self, action: #selector(deleteTapped), for: .touchUpInside)
+        delete.addTarget(self, action: #selector(deleteTapped), for: .touchDown)
         let hold = UILongPressGestureRecognizer(target: self, action: #selector(deleteHeld(_:)))
         hold.minimumPressDuration = 0.4
         delete.addGestureRecognizer(hold)
@@ -1428,11 +1477,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             emojiTabStack.addArrangedSubview(b)
             emojiTabButtons.append(b)
         }
-        // Index 0 is Frequently Used when recents exist,
-        // otherwise Smileys. Clamp in case the section list
-        // changed since the last open.
+        // Restore by NAME: inserting Frequently Used shifts every
+        // index by one, so a saved index reopened the wrong
+        // category after recents first appeared.
+        if let name = selectedEmojiCategoryName,
+           let idx = emojiCategories.firstIndex(where: { $0.name == name }) {
+            selectedEmojiCategory = idx
+        }
         selectedEmojiCategory = min(max(0, selectedEmojiCategory),
                                     max(0, emojiCategories.count - 1))
+        if emojiCategories.indices.contains(selectedEmojiCategory) {
+            selectedEmojiCategoryName =
+                emojiCategories[selectedEmojiCategory].name
+        }
         emojiCollection.reloadData()
         emojiContainer.layoutIfNeeded()
         selectEmojiCategory(selectedEmojiCategory, scroll: true)
@@ -1446,7 +1503,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func selectEmojiCategory(_ index: Int, scroll: Bool) {
         if emojiSearchActive { return }
+        guard emojiCategories.indices.contains(index) else { return }
         selectedEmojiCategory = index
+        selectedEmojiCategoryName = emojiCategories[index].name
         for (i, b) in emojiTabButtons.enumerated() {
             b.backgroundColor = (i == index) ? keyColor : .clear
         }
@@ -1485,9 +1544,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                         cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(
             withReuseIdentifier: "emoji", for: indexPath) as! EmojiCell
-        cell.label.text = emojiSearchActive
-            ? filteredEmojis[indexPath.item]
-            : emojiCategories[indexPath.section].emojis[indexPath.item]
+        if emojiSearchActive {
+            cell.label.text = filteredEmojis.indices.contains(indexPath.item)
+                ? filteredEmojis[indexPath.item] : nil
+        } else if emojiCategories.indices.contains(indexPath.section),
+                  emojiCategories[indexPath.section].emojis
+                    .indices.contains(indexPath.item) {
+            cell.label.text =
+                emojiCategories[indexPath.section].emojis[indexPath.item]
+        } else {
+            cell.label.text = nil
+        }
         return cell
     }
 
@@ -1498,7 +1565,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             ofKind: kind, withReuseIdentifier: "header",
             for: indexPath) as! EmojiHeader
         header.label.text = emojiSearchActive
-            ? "" : emojiCategories[indexPath.section].name
+            ? "" : (emojiCategories.indices.contains(indexPath.section)
+                    ? emojiCategories[indexPath.section].name : "")
         header.label.textColor = isDark ? .lightGray : .darkGray
         header.backgroundColor = bgColor
         header.contentView.backgroundColor = bgColor
@@ -1525,9 +1593,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     func collectionView(_ collectionView: UICollectionView,
                         didSelectItemAt indexPath: IndexPath) {
-        let emoji = emojiSearchActive
-            ? filteredEmojis[indexPath.item]
-            : emojiCategories[indexPath.section].emojis[indexPath.item]
+        let emoji: String
+        if emojiSearchActive {
+            guard filteredEmojis.indices.contains(indexPath.item) else { return }
+            emoji = filteredEmojis[indexPath.item]
+        } else {
+            guard emojiCategories.indices.contains(indexPath.section),
+                  emojiCategories[indexPath.section].emojis
+                    .indices.contains(indexPath.item) else { return }
+            emoji = emojiCategories[indexPath.section].emojis[indexPath.item]
+        }
         textDocumentProxy.insertText(emoji)
         feedback()
         rememberEmoji(emoji)
@@ -1541,6 +1616,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         else { return }
         if visible.section != selectedEmojiCategory {
             selectedEmojiCategory = visible.section
+            if emojiCategories.indices.contains(visible.section) {
+                selectedEmojiCategoryName =
+                    emojiCategories[visible.section].name
+            }
             for (i, b) in emojiTabButtons.enumerated() {
                 b.backgroundColor = (i == visible.section) ? keyColor : .clear
             }
@@ -1574,10 +1653,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.layer.cornerRadius = 8
         b.layer.borderWidth = 0.5
         b.layer.borderColor = UIColor.separator.cgColor
+        // Touch-down like Apple search keys; release-only felt laggy.
         b.addAction(UIAction { [weak self] _ in
             self?.feedback()
             action()
-        }, for: .touchUpInside)
+        }, for: .touchDown)
         return b
     }
 
@@ -1615,6 +1695,22 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         applyEmojiSearchFilter()
     }
 
+    @objc private func emojiSearchDeleteHeld(
+        _ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            stopDeleteTimer()
+            deleteTimer = Timer.scheduledTimer(
+                withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+                self?.emojiSearchDelete()
+            }
+        case .ended, .cancelled, .failed:
+            stopDeleteTimer()
+        default:
+            break
+        }
+    }
+
     private func emojiSearchClearTapped() {
         feedback()
         if emojiSearchTyping {
@@ -1646,8 +1742,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         filteredEmojis = []
         updateEmojiSearchUI()
         if reload, wasActive {
-            emojiCollection?.reloadData()
-            selectEmojiCategory(selectedEmojiCategory, scroll: true)
+            // Rebuild tabs too: emojis used during search change
+            // Frequently Used, which the cached categories miss.
+            buildEmojiPanel()
         }
     }
 
@@ -1685,7 +1782,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiSearchIndexBuilding = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var seen = Set<String>()
-            var index: [(emoji: String, text: String)] = []
+            var index: [(emoji: String, text: String, words: [String])] = []
             for category in EmojiData.categories {
                 for emoji in category.emojis where seen.insert(emoji).inserted {
                     let raw = emoji.applyingTransform(
@@ -1715,9 +1812,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                             extra = " flag:" + code
                         }
                     }
-                    index.append((emoji,
-                                  name + " " + category.name.lowercased()
-                                  + extra))
+                    let text = name + " " + category.name.lowercased() + extra
+                    index.append((emoji, text,
+                                  text.split(separator: " ").map(String.init)))
                 }
             }
             DispatchQueue.main.async {
@@ -1763,7 +1860,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         "football": ["soccer", "football"],
         "cricket": ["cricket"], "rain": ["rain", "umbrella"],
         "snow": ["snow", "snowman"], "hot": ["hot", "fire"],
-        "cold": ["cold", "freezing", "snow"]
+        "cold": ["cold", "freezing", "snow"],
+        "thank": ["folded hands"], "thanks": ["folded hands"],
+        "please": ["folded hands"], "bye": ["waving hand"],
+        "hello": ["waving hand"], "makeup": ["lipstick", "nail polish"],
+        "bride": ["bride", "veil"], "wedding": ["bride", "ring", "church"]
     ]
 
     private func applyEmojiSearchFilter() {
@@ -1778,25 +1879,44 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 : recents
         } else if let index = emojiSearchIndex {
             let tokens = query.split(separator: " ").map(String.init)
-            filteredEmojis = index.filter { entry in
+            // Synonyms also match by prefix, so "hap"/"ind"/"nam"
+            // already find happy/india/namaste while typing.
+            func synonymTerms(for token: String) -> [String] {
+                Self.emojiSearchSynonyms.flatMap { key, terms in
+                    (key == token || (token.count >= 3
+                                      && key.hasPrefix(token)))
+                        ? terms : []
+                }
+            }
+            var scored: [(score: Int, order: Int, emoji: String)] = []
+            for (order, entry) in index.enumerated() {
                 // Word-prefix match, not raw substring: substring
                 // made "cat" match every flag ("regional
-                // indiCATor") and "ok" match cook/look. Prefix
-                // still matches while typing ("smil" -> smiling).
-                let words = entry.text.split(separator: " ")
-                    .map(String.init)
+                // indiCATor") and "ok" match cook/look.
                 func matches(_ term: String) -> Bool {
                     if term.contains(" ") || term.contains(":") {
                         return entry.text.contains(term)
                     }
-                    return words.contains { $0.hasPrefix(term) }
+                    return entry.words.contains { $0.hasPrefix(term) }
                 }
-                return tokens.allSatisfy { token in
-                    entry.emoji == token || matches(token)
-                        || (Self.emojiSearchSynonyms[token] ?? [])
-                            .contains(where: matches)
+                var score = 0
+                var ok = true
+                for token in tokens {
+                    if entry.emoji == token || entry.words.contains(token) {
+                        score += 0 // exact word first
+                    } else if matches(token) {
+                        score += 1
+                    } else if synonymTerms(for: token).contains(where: matches) {
+                        score += 2
+                    } else {
+                        ok = false; break
+                    }
                 }
-            }.map { $0.emoji }
+                if ok { scored.append((score, order, entry.emoji)) }
+            }
+            filteredEmojis = scored
+                .sorted { ($0.score, $0.order) < ($1.score, $1.order) }
+                .map { $0.emoji }
         } else {
             filteredEmojis = [] // index still building; refiltered on ready
         }
@@ -1840,6 +1960,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private func buildSettingsPanel() {
         clearPanel()
         setPanelHeader(title: "Settings", trailingText: nil)
+        addThemeRow()
         addSettingRow(title: "Auto spell change after space",
                       isOn: Shared.autoCorrectEnabled,
                       key: Shared.Key.autoCorrect)
@@ -1852,6 +1973,53 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if !Shared.appGroupAvailable {
             addPanelTitle("Settings changed here apply immediately.")
         }
+    }
+
+    /// Theme cycle inside the keyboard: the main-app theme picker
+    /// cannot reach here when the signer strips the App Group.
+    private func addThemeRow() {
+        let card = makePanelCard()
+        let row = UIStackView()
+        row.axis = .horizontal
+        row.spacing = 10
+        row.alignment = .center
+        row.isLayoutMarginsRelativeArrangement = true
+        row.layoutMargins = UIEdgeInsets(top: 8, left: 14, bottom: 8, right: 12)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: card.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: card.trailingAnchor),
+            row.topAnchor.constraint(equalTo: card.topAnchor),
+            row.bottomAnchor.constraint(equalTo: card.bottomAnchor)
+        ])
+        let label = UILabel()
+        label.text = "Theme"
+        label.font = .systemFont(ofSize: 16)
+        label.textColor = textColor
+        row.addArrangedSubview(label)
+        let value = UIButton(type: .system)
+        let names = ["auto": "Auto", "light": "Light", "dark": "Dark"]
+        value.setTitle(names[Shared.themeValue] ?? "Auto", for: .normal)
+        value.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
+        value.setTitleColor(accent, for: .normal)
+        value.setContentHuggingPriority(.required, for: .horizontal)
+        value.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.feedback()
+            let order = ["auto", "light", "dark"]
+            let next = order[((order.firstIndex(of: Shared.themeValue) ?? 0)
+                              + 1) % order.count]
+            Shared.setTheme(next)
+            self.refreshCachedSettings()
+            self.rebuildKeys()
+            self.updateSuggestions()
+            self.refreshEmojiPanelColours()
+            self.buildSettingsPanel()
+        }, for: .touchUpInside)
+        row.addArrangedSubview(value)
+        card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
+        panelStack.addArrangedSubview(card)
     }
 
     private func addSettingRow(title: String, isOn: Bool, key: String) {
@@ -1927,7 +2095,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
     }
 
-    private func buildClipboardPanel() {
+    private func buildClipboardPanel(preserveScroll: Bool = false) {
+        let savedOffset = panelScroll.contentOffset
         clearPanel()
         let allItems = ClipboardStore.load()
         let pinnedItems = allItems.filter { $0.pinned }
@@ -1975,6 +2144,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             stack.addArrangedSubview(subtitle)
             card.heightAnchor.constraint(equalToConstant: 140).isActive = true
             panelStack.addArrangedSubview(card)
+            if preserveScroll {
+                panelScroll.setContentOffset(savedOffset, animated: false)
+            }
             return
         }
 
@@ -2036,7 +2208,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             pin.addAction(UIAction { [weak self] _ in
                 self?.feedback()
                 _ = ClipboardStore.togglePin(id: item.id)
-                self?.buildClipboardPanel()
+                self?.buildClipboardPanel(preserveScroll: true)
             }, for: .touchUpInside)
             row.addArrangedSubview(pin)
 
@@ -2045,7 +2217,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             del.addAction(UIAction { [weak self] _ in
                 self?.feedback()
                 _ = ClipboardStore.delete(id: item.id)
-                self?.buildClipboardPanel()
+                self?.buildClipboardPanel(preserveScroll: true)
             }, for: .touchUpInside)
             row.addArrangedSubview(del)
 
@@ -2070,6 +2242,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
             card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
             panelStack.addArrangedSubview(card)
+        }
+        // Pin/delete rebuild must not jump back to the top.
+        if preserveScroll {
+            DispatchQueue.main.async { [weak self] in
+                self?.panelScroll.setContentOffset(savedOffset, animated: false)
+            }
         }
     }
 
@@ -2180,10 +2358,22 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return guesses
     }
 
+    /// Emails, URLs, codes and words with digits must never be
+    /// "corrected" (auto-change on space could corrupt them).
+    private func isCheckableWord(_ word: String) -> Bool {
+        word.count > 1
+            && word.rangeOfCharacter(from: .letters) != nil
+            && word.rangeOfCharacter(from: .decimalDigits) == nil
+            && !word.contains(where: { "@._/\\#~".contains($0) })
+    }
+
     private func correction(for word: String) -> String? {
-        guard let checker = language.checkerLanguage,
-              checkerAvailable(checker) else { return nil }
-        return guessesCached(word, checker: checker).first
+        guard isCheckableWord(word),
+              let checker = language.checkerLanguage,
+              checkerAvailable(checker),
+              !isCorrectCached(word, checker: checker) else { return nil }
+        return guessesCached(word, checker: checker,
+                             assumeMisspelled: true).first
     }
 
     // MARK: Suggestion bar rendering
@@ -2207,6 +2397,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         b.accessibilityLabel = nil
     }
 
+    private func repaintBarCards() {
+        for b in [fixAllButton, clipboardButton, settingsButton] {
+            b.backgroundColor = keyColor
+            b.layer.borderColor = UIColor.separator.cgColor
+        }
+    }
+
     /// Empty state: 3 blank empty cards, no placeholder text,
     /// so the bar stays clean while typing. Corrections fill
     /// the slots only after a completed word.
@@ -2220,9 +2417,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // unavailable) so the bar layout never jumps.
         fixAllButton.isEnabled = (language == .english)
         fixAllButton.alpha = (language == .english) ? 1 : 0.35
-        fixAllButton.backgroundColor = keyColor
-        clipboardButton.backgroundColor = keyColor
-        settingsButton.backgroundColor = keyColor
+        repaintBarCards()
         for b in suggestionButtons {
             resetSlot(b) // blank card, no title
         }
@@ -2267,8 +2462,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
               // written only once whitespace or punctuation
               // follows it.
               ctx.isPrevious || !ctx.trailingPunctuation.isEmpty,
-              ctx.word.count > 1,
-              ctx.word.rangeOfCharacter(from: .letters) != nil
+              isCheckableWord(ctx.word)
         else {
             renderSuggestionPlaceholder()
             return
@@ -2283,9 +2477,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         suggestionReplacements = [nil, nil, nil]
         suggestionBarIsPlaceholder = false
         for b in suggestionButtons { resetSlot(b) }
-        clipboardButton.backgroundColor = keyColor
-        settingsButton.backgroundColor = keyColor
-        fixAllButton.backgroundColor = keyColor
+        repaintBarCards()
 
         if isCorrectCached(ctx.word, checker: checker) {
             suggestionButtons[0].setTitle(nil, for: .normal)
@@ -2386,6 +2578,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let after = textDocumentProxy.documentContextAfterInput ?? ""
         guard !before.isEmpty || !after.isEmpty else { return }
         let corrected = SpellChecker.correctText(before + after, language: "en_US")
+        if corrected == before + after {
+            renderSuggestionPlaceholder()
+            suggestionBarIsPlaceholder = false
+            suggestionButtons[1].setTitle("✓ Correct", for: .normal)
+            return
+        }
         // Cursor belongs after the corrected "before" text.
         // Using -after.count lands wrong when corrections in the
         // after-text change its length.
