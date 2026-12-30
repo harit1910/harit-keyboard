@@ -31,7 +31,8 @@ final class KeyButton: UIButton {
 /// spell-check-only suggestion bar,
 /// emoji panel, and a clipboard panel (last 20) behind a button.
 final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedback,
-    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
+    UICollectionViewDataSource, UICollectionViewDelegateFlowLayout,
+    UIGestureRecognizerDelegate {
 
     var enableInputClicksWhenVisible: Bool { true }
 
@@ -210,7 +211,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         refreshCachedSettings()
         // rebuildKeys resets suggestion title colours; repaint the
         // bar so the centre correction keeps white-on-blue.
-        if cachedDark != wasDark { rebuildKeys(); updateSuggestions() }
+        // Emoji panel/search colours too: a light/dark flip while
+        // the panel is open (auto theme at sunset) otherwise
+        // leaves the search field and keys in the old theme.
+        if cachedDark != wasDark {
+            rebuildKeys(); updateSuggestions()
+            refreshEmojiPanelColours(); updateEmojiSearchUI()
+        }
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -1161,6 +1168,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         field.accessibilityTraits = .button
         let fieldTap = UITapGestureRecognizer(
             target: self, action: #selector(emojiSearchFieldTapped))
+        // Delegate rejects touches on the clear (x) button inside
+        // the field, which would otherwise ALSO fire this tap:
+        // after Done, x reopened search typing instead of exiting.
+        fieldTap.delegate = self
         field.addGestureRecognizer(fieldTap)
         emojiSearchField = field
         searchRow.addArrangedSubview(field)
@@ -1176,7 +1187,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         searchLabel.text = "Search emoji"
         searchLabel.font = .systemFont(ofSize: 16)
         searchLabel.textColor = .secondaryLabel
-        searchLabel.lineBreakMode = .byTruncatingTail
+        // Head truncation: a long query keeps the last typed
+        // characters visible, like a real search field.
+        searchLabel.lineBreakMode = .byTruncatingHead
         searchLabel.translatesAutoresizingMaskIntoConstraints = false
         field.addSubview(searchLabel)
         emojiSearchLabel = searchLabel
@@ -1366,11 +1379,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiCollectionBottomToBar?.isActive = true
     }
 
-    private func buildEmojiPanel() {
-        resetEmojiSearch(reload: false)
-        cachedEmojiCategories = nil
+    /// Search field/keys and bottom bar are built once; refresh
+    /// theme colours on panel open and on a light/dark flip so
+    /// neither leaves stale colours. Does not touch search
+    /// state, so it is safe mid-search.
+    private func refreshEmojiPanelColours() {
         emojiSearchField?.backgroundColor = keyColor
-        // Search keys were built once; refresh theme colours.
         emojiSearchKeys?.arrangedSubviews.forEach { row in
             (row as? UIStackView)?.arrangedSubviews.forEach { view in
                 guard let b = view as? KeyButton else { return }
@@ -1383,12 +1397,20 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 }
             }
         }
-        // Tab bar was built once; refresh theme colours on open
-        // so a light/dark switch never leaves stale colours.
         emojiABCButton?.setTitleColor(textColor, for: .normal)
         emojiDeleteButton?.tintColor = textColor
+        for (i, b) in emojiTabButtons.enumerated() {
+            b.backgroundColor = (i == selectedEmojiCategory
+                                 && !emojiSearchActive) ? keyColor : .clear
+        }
         emojiContainer.backgroundColor = bgColor
-        emojiCollection.backgroundColor = bgColor
+        emojiCollection?.backgroundColor = bgColor
+    }
+
+    private func buildEmojiPanel() {
+        resetEmojiSearch(reload: false)
+        cachedEmojiCategories = nil
+        refreshEmojiPanelColours()
         // Rebuild category tabs (recents count can change selection).
         emojiTabStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         emojiTabButtons = []
@@ -1559,6 +1581,16 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         return b
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldReceive touch: UITouch) -> Bool {
+        // Only the search-field tap has this delegate. Touches on
+        // the clear (x) button inside the field belong to the
+        // button alone (see buildEmojiContainer).
+        guard let clear = emojiSearchClearButton,
+              let touched = touch.view else { return true }
+        return !touched.isDescendant(of: clear)
+    }
+
     @objc private func emojiSearchFieldTapped() {
         feedback()
         if emojiSearchTyping { return }
@@ -1663,8 +1695,29 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                         .replacingOccurrences(of: "}", with: " ")
                         .replacingOccurrences(of: "-", with: " ")
                         .lowercased()
+                    // A country flag's Unicode name is only its
+                    // regional-indicator letters ("...letter i
+                    // ...letter n"), so "india" could never
+                    // match it. Tag flags with their country
+                    // code for the synonym table below.
+                    var extra = ""
+                    let scalars = Array(emoji.unicodeScalars)
+                    if scalars.count == 2,
+                       scalars.allSatisfy({
+                           (0x1F1E6...0x1F1FF).contains($0.value)
+                       }) {
+                        let letters = scalars.compactMap {
+                            UnicodeScalar($0.value - 0x1F1E6 + 97)
+                        }
+                        if letters.count == 2 {
+                            var code = ""
+                            code.unicodeScalars.append(contentsOf: letters)
+                            extra = " flag:" + code
+                        }
+                    }
                     index.append((emoji,
-                                  name + " " + category.name.lowercased()))
+                                  name + " " + category.name.lowercased()
+                                  + extra))
                 }
             }
             DispatchQueue.main.async {
@@ -1677,7 +1730,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private static let emojiSearchSynonyms: [String: [String]] = [
-        "happy": ["smiling", "grinning", "joy"],
+        // "party horn": older Unicode name of 🥳, so
+        // "happy birthday" finds it under either name.
+        "happy": ["smiling", "grinning", "joy", "partying",
+                  "party horn"],
+        "smile": ["smiling", "smile"],
+        // ❤️ is "heavy black heart" in Unicode, never "red".
+        "red": ["red", "heavy black heart"],
+        "namaste": ["folded hands"],
+        "diwali": ["diya", "sparkles", "fireworks"],
         "sad": ["crying", "disappointed", "pensive"],
         "laugh": ["joy", "grinning", "laughing"],
         "love": ["heart", "kissing", "smiling face with hearts"],
@@ -1694,7 +1755,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         "kiss": ["kiss", "kissing"],
         "thumbs": ["thumbs"], "ok": ["ok hand", "thumbs up"],
         "pray": ["folded hands", "pray"],
-        "india": ["india"], "flag": ["flag"],
+        "india": ["flag:in"], "flag": ["flag"],
         "flower": ["flower", "rose", "blossom"],
         "star": ["star"], "sun": ["sun"], "moon": ["moon"],
         "car": ["car", "automobile"], "phone": ["phone", "mobile"],
@@ -1718,13 +1779,24 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         } else if let index = emojiSearchIndex {
             let tokens = query.split(separator: " ").map(String.init)
             filteredEmojis = index.filter { entry in
-                tokens.allSatisfy { token in
-                    if entry.text.contains(token)
-                        || entry.emoji == token { return true }
-                    return (Self.emojiSearchSynonyms[token] ?? [])
-                        .contains { entry.text.contains($0) }
+                // Word-prefix match, not raw substring: substring
+                // made "cat" match every flag ("regional
+                // indiCATor") and "ok" match cook/look. Prefix
+                // still matches while typing ("smil" -> smiling).
+                let words = entry.text.split(separator: " ")
+                    .map(String.init)
+                func matches(_ term: String) -> Bool {
+                    if term.contains(" ") || term.contains(":") {
+                        return entry.text.contains(term)
+                    }
+                    return words.contains { $0.hasPrefix(term) }
                 }
-            }.map(\.emoji)
+                return tokens.allSatisfy { token in
+                    entry.emoji == token || matches(token)
+                        || (Self.emojiSearchSynonyms[token] ?? [])
+                            .contains(where: matches)
+                }
+            }.map { $0.emoji }
         } else {
             filteredEmojis = [] // index still building; refiltered on ready
         }
