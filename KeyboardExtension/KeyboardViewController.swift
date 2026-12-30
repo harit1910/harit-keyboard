@@ -9,9 +9,29 @@ final class KeyButton: UIButton {
     // without it the key looks unresponsive until touch-up inserts.
     override var isHighlighted: Bool {
         didSet {
+            // Background swaps instantly on touch-down (smoothness
+            // first); only a subtle visual scale eases over 120ms
+            // with the Apple curve cubic-bezier(.25,.1,.25,1).
+            // Transform is visual only: no layout, no hit-area or
+            // typing-logic change, and Reduce Motion skips it.
             backgroundColor = isHighlighted
                 ? (highlightedBackground ?? normalBackground)
                 : normalBackground
+            guard !UIAccessibility.isReduceMotionEnabled else {
+                layer.transform = CATransform3DIdentity
+                return
+            }
+            let downScale: CGFloat = bounds.width > 120 ? 0.995 : 0.97
+            let target: CGFloat = isHighlighted ? downScale : 1
+            let from = layer.presentation()?.transform.m11 ?? 1
+            layer.transform = CATransform3DMakeScale(target, target, 1)
+            let scale = CABasicAnimation(keyPath: "transform.scale")
+            scale.fromValue = from
+            scale.toValue = target
+            scale.duration = 0.12
+            scale.timingFunction = CAMediaTimingFunction(
+                controlPoints: 0.25, 0.1, 0.25, 1)
+            layer.add(scale, forKey: "keyPressScale")
         }
     }
     override func layoutSubviews() {
@@ -934,7 +954,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         feedback()
         panel = .language
         buildLanguagePanel()
-        showPanel(.language)
+        showPanel(.language, animated: true)
     }
 
     private func setLanguage(_ newLanguage: KeyboardLanguage) {
@@ -1002,7 +1022,58 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     // MARK: - Panels (emoji / clipboard / language)
 
-    private func showPanel(_ newPanel: Panel) {
+    /// Light panel entrance: iOS sheet curve
+    /// cubic-bezier(.32,.72,0,1), 350ms, slide-up + fade.
+    /// Layer animations only (model alpha/transform stay normal),
+    /// so a tap during the slide still works and nothing can be
+    /// left invisible if the panel changes mid-animation.
+    /// Reduce Motion skips it entirely.
+    private func animatePanelEntrance(_ views: [UIView]) {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        for view in views where !view.isHidden {
+            let move = CABasicAnimation(
+                keyPath: "transform.translation.y")
+            move.fromValue = 18
+            move.toValue = 0
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            let group = CAAnimationGroup()
+            group.animations = [move, fade]
+            group.duration = 0.35
+            group.timingFunction = CAMediaTimingFunction(
+                controlPoints: 0.32, 0.72, 0, 1)
+            view.layer.add(group, forKey: "panelEntrance")
+        }
+    }
+
+    /// Clipboard/settings/language cards: BlurFade-style
+    /// opacity + rise, ease-out cubic-bezier(.22,1,.36,1).
+    /// No blur filter (scroll-lag risk); stagger is capped so
+    /// a full 20-card clipboard never queues a long cascade.
+    private func animatePanelCards() {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        let now = CACurrentMediaTime()
+        for (index, card) in panelStack.arrangedSubviews.enumerated() {
+            let move = CABasicAnimation(
+                keyPath: "transform.translation.y")
+            move.fromValue = 8
+            move.toValue = 0
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            let group = CAAnimationGroup()
+            group.animations = [move, fade]
+            group.duration = 0.45
+            group.beginTime = now + min(Double(index), 6) * 0.03
+            group.fillMode = .backwards
+            group.timingFunction = CAMediaTimingFunction(
+                controlPoints: 0.22, 1, 0.36, 1)
+            card.layer.add(group, forKey: "panelCardFade")
+        }
+    }
+
+    private func showPanel(_ newPanel: Panel, animated: Bool = false) {
         if newPanel != .emoji, emojiSearchActive {
             resetEmojiSearch(reload: false)
         }
@@ -1021,14 +1092,34 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         emojiContainer.backgroundColor = bgColor
         emojiCollection?.backgroundColor = bgColor
         clipboardTabStack.backgroundColor = keyColor
+        // Only explicit panel taps animate. Appear, theme flips,
+        // language switches and the 123 page pass animated:false
+        // so typing/opening never waits on or replays motion.
+        if animated {
+            switch newPanel {
+            case .emoji:
+                animatePanelEntrance([emojiContainer])
+            case .clipboard:
+                animatePanelEntrance(
+                    [panelHeader, clipboardTabStack, panelScroll])
+                animatePanelCards()
+            case .settings, .language:
+                animatePanelEntrance([panelHeader, panelScroll])
+                animatePanelCards()
+            case .keys:
+                animatePanelEntrance([keysStack])
+            case .symbols:
+                break
+            }
+        }
     }
 
     /// Return from a panel to the letter keys. If the 123 symbols
     /// page was built before the panel opened, keysStack still
     /// shows symbol rows while panel says .keys, so ABC looked
     /// dead for one tap. Rebuild only when the signature differs.
-    private func returnToKeys() {
-        showPanel(.keys)
+    private func returnToKeys(animated: Bool = true) {
+        showPanel(.keys, animated: animated)
         if builtKeysSignature != keysSignature {
             rebuildKeys()
             updateSuggestions()
@@ -1143,7 +1234,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if panel == .emoji {
             returnToKeys(); return
         }
-        showPanel(.emoji)
+        showPanel(.emoji, animated: true)
         buildEmojiPanel()
     }
 
@@ -2418,7 +2509,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             returnToKeys(); return
         }
         buildSettingsPanel()
-        showPanel(.settings)
+        showPanel(.settings, animated: true)
     }
 
     private func buildSettingsPanel() {
@@ -2530,7 +2621,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
         checkPasteboard()
         buildClipboardPanel()
-        showPanel(.clipboard)
+        showPanel(.clipboard, animated: true)
     }
 
     private func buildClipboardTabs(allCount: Int, pinnedCount: Int) {
