@@ -25,7 +25,9 @@ Apple ID. No Mac needed at home.
   No next-word predictions. Auto spell change after space and haptic
   touch are **OFF by default**; turn them on in the gear settings
   inside the keyboard.
-- **Emoji panel:** full Apple-style categories, bigger emojis
+- **Emoji panel:** full iOS categories, bigger emojis, exact iOS-style
+  Search Emoji (type a word, matching emojis come live), long-press
+  a person/hand emoji for skin tones
   (7 per row), Frequently Used, category tabs, ABC back button, and
   an Apple-style **search bar** on top (try `india`, `cat`, `smile`,
   `red heart`, `namaste`).

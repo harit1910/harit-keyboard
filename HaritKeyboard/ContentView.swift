@@ -46,7 +46,7 @@ struct ContentView: View {
                     Label("Number row always visible", systemImage: "number")
                     Label("Spell-check bar — corrections only, no next-word guessing", systemImage: "textformat.abc")
                     Label("Clipboard button shows your last 20 copies", systemImage: "doc.on.clipboard")
-                    Label("Emoji panel, symbols page, long-press for symbols", systemImage: "face.smiling")
+                    Label("Emoji panel with Search Emoji, symbols page, long-press for symbols and skin tones", systemImage: "face.smiling")
                 }
                 Section {
                     Button("Open iPhone Settings") {
@@ -88,7 +88,7 @@ struct ContentView: View {
                 }
                 Section("Last \(ClipboardStore.maxItems) copies") {
                     if items.isEmpty {
-                        Text("Nothing copied yet. Copy text in any app, then open the keyboard — it will appear here and in the keyboard's clipboard panel.")
+                        Text("Nothing copied yet. Copy text in any app, then open the keyboard clipboard panel — it will appear here and there.")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(items) { item in
