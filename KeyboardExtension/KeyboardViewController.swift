@@ -1809,7 +1809,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     private func makeEmojiSearchKey(
         title: String?, systemImage: String? = nil,
-        action: @escaping () -> Void) -> UIButton {
+        action: @escaping () -> Void) -> KeyButton {
         let b = KeyButton(type: .system)
         b.setTitle(title, for: .normal)
         if let systemImage {
