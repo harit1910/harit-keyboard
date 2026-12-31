@@ -793,7 +793,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 ])
             }
             let hold = UILongPressGestureRecognizer(target: self, action: #selector(keyHeld(_:)))
-            hold.minimumPressDuration = 0.35
+            hold.minimumPressDuration = 0.30
+            // Default allowableMovement (10pt) cancelled the
+            // long press on edge keys like P when the finger
+            // slid slightly, so "?" sometimes never inserted.
+            hold.allowableMovement = 30
             hold.cancelsTouchesInView = false
             button.addGestureRecognizer(hold)
         }
