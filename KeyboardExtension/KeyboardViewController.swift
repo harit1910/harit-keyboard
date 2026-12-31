@@ -8,6 +8,20 @@ final class KeyButton: UIButton {
     /// Character inserted on touch-down, so a long-press can
     /// replace exactly it with the secondary symbol.
     var insertedOnTouchDown: String?
+    /// Document context captured BEFORE that touch-down insert.
+    /// documentContextBeforeInput is a host-provided snapshot
+    /// and can lag the insert: at long-press time it may still
+    /// show the pre-insert text, so a plain hasSuffix(primary)
+    /// guard failed the FIRST long-press (only "p" stayed) and
+    /// passed the second (leaving "p?"). Comparing against the
+    /// captured base accepts both the stale and fresh snapshot.
+    var contextBeforeInsert: String?
+    var contextAfterInsert: String?
+    /// Edit generation at touch-down; any later document edit
+    /// (rollover key, delete, cursor move) invalidates the
+    /// pending replace so it can never delete the wrong char.
+    var insertGeneration: Int = -1
+    var insertTime: Date?
     /// Extra touch area into dead space beside the key (the
     /// half-key spacers beside a / l on the 9-key row were a
     /// dead zone: taps there inserted nothing).
@@ -119,6 +133,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var panel: Panel = .keys
     private var language: KeyboardLanguage = Shared.selectedLanguage
     private var deleteTimer: Timer?
+    /// Bumped on every document edit / cursor move. A pending
+    /// long-press replace is valid only while its touch-down
+    /// generation is still current (nothing typed in between).
+    private var editGeneration = 0
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
     // Cached settings/theme: Shared.* reads probe the App Group
@@ -874,6 +892,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         }
         // Insert first; everything else after, so nothing
         // (rebuild/spell-check/settings) delays the character.
+        // Only secondary keys capture the pre-insert context
+        // (two cached snapshot reads) for the long-press
+        // replace guard in keyHeld.
+        editGeneration += 1
+        sender.insertGeneration = editGeneration
+        sender.insertTime = Date()
+        if sender.secondary != nil {
+            sender.contextBeforeInsert =
+                textDocumentProxy.documentContextBeforeInput
+            sender.contextAfterInsert =
+                textDocumentProxy.documentContextAfterInput
+        }
         sender.insertedOnTouchDown = text
         textDocumentProxy.insertText(text)
         feedback()
@@ -896,24 +926,102 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
               let button = gesture.view as? KeyButton,
               let secondary = button.secondary else { return }
         // The primary already inserted on touch-down; a long
-        // press replaces it with the secondary symbol. Only
-        // delete when the document still ends with exactly that
-        // character — a rollover key in between must not be
-        // deleted instead.
+        // press replaces it with the secondary symbol.
+        //
+        // Do NOT guard on documentContextBeforeInput.hasSuffix
+        // alone: that snapshot lags the touch-down insert, so
+        // on the first long-press it still showed the text
+        // before "p" and the replace was skipped (only "p");
+        // the second long-press then replaced its own "p",
+        // leaving "p?". Instead validate the pending insert
+        // itself: same edit generation (no rollover/delete/
+        // cursor move since touch-down), recent, no selection,
+        // and the context snapshot is either still the captured
+        // base (stale) or base + primary (fresh), with the
+        // after-context unchanged (cursor did not move).
         guard let primary = button.insertedOnTouchDown,
-              (textDocumentProxy.documentContextBeforeInput ?? "")
-                  .hasSuffix(primary) else {
+              button.insertGeneration == editGeneration,
+              let insertTime = button.insertTime,
+              Date().timeIntervalSince(insertTime) < 3,
+              (textDocumentProxy.selectedText ?? "").isEmpty,
+              contextMatchesPendingInsert(button, primary: primary)
+        else {
             // Rollover/deleted/cursor moved: inserting the
             // secondary here would leave a stray symbol.
             button.insertedOnTouchDown = nil
             return
         }
+        editGeneration += 1
         textDocumentProxy.deleteBackward()
         button.insertedOnTouchDown = nil
         textDocumentProxy.insertText(secondary)
         feedback()
         if Self.completesWord(secondary) { updateSuggestions() }
         else { clearSuggestionsIfNeeded() }
+    }
+
+    /// True when the current context snapshot is consistent
+    /// with the touch-down insert still being the last edit:
+    /// before-context is the captured base (snapshot stale,
+    /// insert not reflected yet — the first-long-press case)
+    /// or base + primary (snapshot fresh), allowing for the
+    /// system truncating long contexts; after-context must be
+    /// unchanged, so a cursor move rejects the replace.
+    private func contextMatchesPendingInsert(
+        _ button: KeyButton, primary: String) -> Bool {
+        let base = button.contextBeforeInsert
+        let now = textDocumentProxy.documentContextBeforeInput
+        let beforeOK: Bool
+        switch (base, now) {
+        case (nil, nil):
+            beforeOK = true
+        case let (base?, now?):
+            if now == base {
+                beforeOK = true // stale snapshot
+            } else if now.hasSuffix(primary) {
+                // Fresh snapshot; tolerate truncation of a
+                // long context in either direction, and a
+                // base captured before fast-typed prior keys
+                // were reflected (base empty, now "as" when
+                // holding s). Generation + after-context +
+                // selection checks above cover cursor moves.
+                // A lone primary with a non-empty base is a
+                // cursor move, never truncation that extreme.
+                let nowBase = String(now.dropLast(primary.count))
+                beforeOK = base.isEmpty
+                    || (!nowBase.isEmpty
+                        && (base.hasSuffix(nowBase)
+                            || nowBase.hasSuffix(base)))
+            } else {
+                beforeOK = false
+            }
+        case (nil, let now?):
+            // Base unknown (proxy gave nil at touch-down):
+            // accept only a fresh-looking snapshot.
+            beforeOK = now.hasSuffix(primary)
+        case (_?, nil):
+            beforeOK = false // context vanished: field changed
+        }
+        guard beforeOK else { return false }
+        switch (button.contextAfterInsert,
+                textDocumentProxy.documentContextAfterInput) {
+        case (nil, nil):
+            return true
+        case let (baseAfter?, nowAfter?):
+            // Exact, or truncation of a long after-context.
+            // Empty must match exactly: cursor moved back
+            // over the inserted char makes nowAfter start
+            // with it while baseAfter was empty.
+            if baseAfter.isEmpty || nowAfter.isEmpty {
+                return baseAfter.isEmpty && nowAfter.isEmpty
+            }
+            return baseAfter.hasPrefix(nowAfter)
+                || nowAfter.hasPrefix(baseAfter)
+        default:
+            // One side unknown: generation + before-context
+            // already validated; do not block the replace.
+            return true
+        }
     }
 
     @objc private func shiftTapped() {
@@ -933,6 +1041,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func deleteTapped() {
+        editGeneration += 1
         textDocumentProxy.deleteBackward()
         feedback()
         // Deleting never checks (hold-delete repeats fast);
@@ -945,8 +1054,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         case .began:
             stopDeleteTimer()
             deleteTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
-                self?.textDocumentProxy.deleteBackward()
-                self?.clearSuggestionsIfNeeded()
+                guard let self else { return }
+                self.editGeneration += 1
+                self.textDocumentProxy.deleteBackward()
+                self.clearSuggestionsIfNeeded()
             }
         case .ended, .cancelled, .failed:
             stopDeleteTimer()
@@ -979,6 +1090,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             let effective = x > 24 ? x - 24 : (x < -24 ? x + 24 : 0)
             let steps = Int((effective - spaceCursorConsumed) / 8)
             if steps != 0 {
+                editGeneration += 1
                 textDocumentProxy.adjustTextPosition(byCharacterOffset: steps)
                 spaceCursorConsumed += CGFloat(steps) * 8
                 clearSuggestionsIfNeeded()
@@ -995,6 +1107,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func spaceTapped() {
+        editGeneration += 1
         // Auto-correct the current word on space (English / supported checker).
         if cachedAutoCorrect,
            (textDocumentProxy.selectedText ?? "").isEmpty,
@@ -1009,6 +1122,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     @objc private func returnTapped() {
+        editGeneration += 1
         textDocumentProxy.insertText("\n")
         feedback()
         updateSuggestions()
@@ -1959,6 +2073,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             emoji = emojiCategories[indexPath.section].emojis[indexPath.item]
         }
         emojiSkinToneStrip?.isHidden = true
+        editGeneration += 1
         textDocumentProxy.insertText(emoji)
         feedback()
         rememberEmoji(emoji)
@@ -2181,6 +2296,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             b.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
                 self.emojiSkinToneStrip?.isHidden = true
+                self.editGeneration += 1
                 self.textDocumentProxy.insertText(variant)
                 self.feedback()
                 self.rememberEmoji(variant)
@@ -2897,8 +3013,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 paste.bottomAnchor.constraint(equalTo: card.bottomAnchor)
             ])
             paste.addAction(UIAction { [weak self] _ in
-                self?.feedback()
-                self?.textDocumentProxy.insertText(item.text)
+                guard let self else { return }
+                self.feedback()
+                self.editGeneration += 1
+                self.textDocumentProxy.insertText(item.text)
                 self?.returnToKeys()
                 self?.updateSuggestions()
             }, for: .touchUpInside)
@@ -3095,6 +3213,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     }
 
     private func replaceWord(_ ctx: WordContext, with replacement: String) {
+        editGeneration += 1
         // Leading punctuation (e.g. "(" in "(teh") is left in
         // place; trailing punctuation and whitespace are restored
         // verbatim, so a Return after the word survives the fix.
@@ -3240,6 +3359,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let before = textDocumentProxy.documentContextBeforeInput ?? ""
         let after = textDocumentProxy.documentContextAfterInput ?? ""
         guard !before.isEmpty || !after.isEmpty else { return }
+        editGeneration += 1
         let corrected = SpellChecker.correctText(before + after, language: "en_US")
         if corrected == before + after {
             renderSuggestionPlaceholder()
