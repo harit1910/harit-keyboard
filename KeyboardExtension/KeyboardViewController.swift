@@ -3017,8 +3017,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 self.feedback()
                 self.editGeneration += 1
                 self.textDocumentProxy.insertText(item.text)
-                self?.returnToKeys()
-                self?.updateSuggestions()
+                self.returnToKeys()
+                self.updateSuggestions()
             }, for: .touchUpInside)
 
             card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
