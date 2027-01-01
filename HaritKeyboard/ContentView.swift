@@ -2,8 +2,10 @@ import SwiftUI
 import UIKit
 
 struct ContentView: View {
-    @AppStorage(Shared.Key.theme, store: Shared.defaults)
-    private var theme: String = "auto"
+    // @State + Shared.themeValue (newest of shared/local) so a
+    // theme change in the keyboard gear shows here too;
+    // @AppStorage read only the shared suite.
+    @State private var theme: String = Shared.themeValue
     // Written through Shared.setBool (shared suite + timestamp) so the
     // keyboard extension picks changes up even if the signer rewrote
     // the App Group ID. @AppStorage alone was not reaching it.
@@ -11,10 +13,11 @@ struct ContentView: View {
     @State private var haptics: Bool = Shared.hapticsEnabled
     @State private var keySound: Bool = Shared.keySoundEnabled
 
-    @AppStorage("settings.language.gu.enabled", store: Shared.defaults)
-    private var gujaratiEnabled: Bool = true
-    @AppStorage("settings.language.hi.enabled", store: Shared.defaults)
-    private var hindiEnabled: Bool = true
+    @State private var gujaratiEnabled: Bool =
+        Shared.isLanguageEnabled(.gujarati)
+    @State private var hindiEnabled: Bool =
+        Shared.isLanguageEnabled(.hindi)
+    @State private var copiedID: UUID?
 
     @State private var items: [ClipboardItem] = []
     @State private var newClip: String = ""
@@ -83,7 +86,7 @@ struct ContentView: View {
                             items = ClipboardStore.add(newClip)
                             newClip = ""
                         }
-                        .disabled(newClip.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(newClip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 Section("Last \(ClipboardStore.maxItems) copies") {
@@ -100,6 +103,11 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            if copiedID == item.id {
+                                Label("Copied", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
                             if item.pinned {
                                 Image(systemName: "pin.fill").foregroundStyle(.orange)
                             }
@@ -107,6 +115,12 @@ struct ContentView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             UIPasteboard.general.string = item.text
+                            copiedID = item.id
+                            let id = item.id
+                            DispatchQueue.main.asyncAfter(
+                                deadline: .now() + 1.5) {
+                                if copiedID == id { copiedID = nil }
+                            }
                         }
                         .swipeActions(edge: .leading) {
                             Button(item.pinned ? "Unpin" : "Pin") {
@@ -145,12 +159,28 @@ struct ContentView: View {
                         Text("Light").tag("light")
                         Text("Dark").tag("dark")
                     }
-                    .onChange(of: theme) { Shared.setTheme($0) }
+                    .onChange(of: theme) {
+                        if $0 != Shared.themeValue {
+                            Shared.setTheme($0)
+                        }
+                    }
                 }
                 Section("Languages") {
                     Label("English (always on)", systemImage: "checkmark.circle.fill")
                     Toggle("ગુજરાતી (Gujarati)", isOn: $gujaratiEnabled)
+                        .onChange(of: gujaratiEnabled) {
+                            if $0 != Shared.isLanguageEnabled(.gujarati) {
+                                Shared.setBool($0, forKey:
+                                    KeyboardLanguage.gujarati.settingsKey)
+                            }
+                        }
                     Toggle("हिन्दी (Hindi)", isOn: $hindiEnabled)
+                        .onChange(of: hindiEnabled) {
+                            if $0 != Shared.isLanguageEnabled(.hindi) {
+                                Shared.setBool($0, forKey:
+                                    KeyboardLanguage.hindi.settingsKey)
+                            }
+                        }
                     Text("Tap the EN / ગુ / हि key on the keyboard to switch language. Long-press it to pick from a list. Spell check works for English; Gujarati/Hindi use it only if iOS supports checking that language.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
@@ -181,13 +211,16 @@ struct ContentView: View {
                 Section {
                     Text(Shared.appGroupAvailable
                         ? "Settings are shared with the keyboard. You can also change them inside the keyboard with the gear button."
-                        : "This install's signer removed the shared App Group, so app settings cannot reach the keyboard. Change auto-correct / haptics inside the keyboard instead: tap the gear button at the top-right of the keyboard.")
+                        : "This install's signer removed the shared App Group, so app settings cannot reach the keyboard. Change theme, languages, auto-correct and haptics inside the keyboard instead: tap the gear button at the top-right of the keyboard.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Settings")
             .onAppear {
+                theme = Shared.themeValue
+                gujaratiEnabled = Shared.isLanguageEnabled(.gujarati)
+                hindiEnabled = Shared.isLanguageEnabled(.hindi)
                 autoCorrect = Shared.autoCorrectEnabled
                 haptics = Shared.hapticsEnabled
                 keySound = Shared.keySoundEnabled

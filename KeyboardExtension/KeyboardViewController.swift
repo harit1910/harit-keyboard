@@ -2829,6 +2829,18 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         addSettingRow(title: "Key click sound",
                       isOn: Shared.keySoundEnabled,
                       key: Shared.Key.keySound)
+        // Language toggles live here too: main-app toggles cannot
+        // reach the keyboard when the signer strips the App Group.
+        addSettingRow(title: "ગુજરાતી (Gujarati)",
+                      isOn: Shared.isLanguageEnabled(.gujarati),
+                      key: KeyboardLanguage.gujarati.settingsKey) { [weak self] on in
+            self?.languageSettingChanged(.gujarati, enabled: on)
+        }
+        addSettingRow(title: "हिन्दी (Hindi)",
+                      isOn: Shared.isLanguageEnabled(.hindi),
+                      key: KeyboardLanguage.hindi.settingsKey) { [weak self] on in
+            self?.languageSettingChanged(.hindi, enabled: on)
+        }
         if !Shared.appGroupAvailable {
             addPanelTitle("Settings changed here apply immediately.")
         }
@@ -2881,7 +2893,19 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         panelStack.addArrangedSubview(card)
     }
 
-    private func addSettingRow(title: String, isOn: Bool, key: String) {
+    private func languageSettingChanged(_ lang: KeyboardLanguage,
+                                        enabled: Bool) {
+        // Turning off the language in use falls back to English;
+        // returnToKeys rebuilds because the signature changes.
+        if !enabled, language == lang {
+            language = .english
+            Shared.selectedLanguage = .english
+            shift = .off
+        }
+    }
+
+    private func addSettingRow(title: String, isOn: Bool, key: String,
+                               onChange: ((Bool) -> Void)? = nil) {
         let card = makePanelCard()
         let row = UIStackView()
         row.axis = .horizontal
@@ -2910,6 +2934,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             guard let sender = action.sender as? UISwitch else { return }
             Shared.setBool(sender.isOn, forKey: key)
             self?.refreshCachedSettings()
+            onChange?(sender.isOn)
         }, for: .valueChanged)
         row.addArrangedSubview(toggle)
         card.heightAnchor.constraint(greaterThanOrEqualToConstant: 56).isActive = true
@@ -3471,7 +3496,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         let correctedBeforeCount = after.isEmpty
             ? corrected.count
             : SpellChecker.correctText(before, language: "en_US").count
-        for _ in 0..<before.count { textDocumentProxy.deleteBackward() }
+        // Move to the end of the after-text and delete BOTH
+        // sides before inserting, otherwise the original
+        // after-text stays and is duplicated ("Hello worldwrld"
+        // when the cursor was mid-sentence).
+        if !after.isEmpty {
+            textDocumentProxy.adjustTextPosition(
+                byCharacterOffset: after.count)
+        }
+        for _ in 0..<(before.count + after.count) {
+            textDocumentProxy.deleteBackward()
+        }
         textDocumentProxy.insertText(corrected)
         if !after.isEmpty {
             textDocumentProxy.adjustTextPosition(
@@ -3481,9 +3516,7 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         renderSuggestionPlaceholder()
         suggestionBarIsPlaceholder = false
         suggestionButtons[0].setTitle(nil, for: .normal)
-        suggestionButtons[1].setTitle(
-            corrected == before + after ? "✓ Correct" : "✓ Fixed",
-            for: .normal)
+        suggestionButtons[1].setTitle("✓ Fixed", for: .normal)
         suggestionButtons[2].setTitle(nil, for: .normal)
     }
 }

@@ -93,6 +93,7 @@ enum Shared {
         for store in [defaults, UserDefaults.standard] {
             store.set(value, forKey: Key.theme)
             store.set(now, forKey: Key.theme + ".changedAt")
+            store.synchronize()
         }
     }
 
@@ -257,7 +258,12 @@ extension Shared {
     }
     static func isLanguageEnabled(_ language: KeyboardLanguage) -> Bool {
         if language == .english { return true }
-        return defaults.object(forKey: language.settingsKey) as? Bool ?? true
+        // Newest-wins across shared + local, like the bool
+        // settings, so the in-keyboard gear toggle works even
+        // when the signer strips the App Group. Values written
+        // by older @AppStorage toggles have no timestamp (0)
+        // and still count.
+        return bool(forKey: language.settingsKey, default: true)
     }
     static var enabledLanguages: [KeyboardLanguage] {
         KeyboardLanguage.allCases.filter { isLanguageEnabled($0) }

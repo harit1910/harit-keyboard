@@ -75,7 +75,7 @@ enum SpellChecker {
         guard language.hasPrefix("en") else { return text }
         guard let regex = try? NSRegularExpression(pattern: "[A-Za-z][A-Za-z']*") else { return text }
         let ns = text as NSString
-        var result = text
+        let result = NSMutableString(string: text)
         // Replace from the end so earlier ranges stay valid.
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         for match in matches.reversed() {
@@ -105,10 +105,10 @@ enum SpellChecker {
                 }
             }
             if let fix = bestCorrection(for: word, language: language) {
-                result = (result as NSString).replacingCharacters(in: match.range, with: fix)
+                result.replaceCharacters(in: match.range, with: fix)
             }
         }
-        return result
+        return result as String
     }
 
     private static func applyCase(of original: String, to guess: String) -> String {
