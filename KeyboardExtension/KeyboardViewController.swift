@@ -3233,10 +3233,17 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private func isCheckableWord(_ word: String) -> Bool {
         // Length cap: a pasted huge token must not run the
         // checker synchronously on the space key.
-        word.count > 1 && word.count <= 64
-            && word.rangeOfCharacter(from: .letters) != nil
-            && word.rangeOfCharacter(from: .decimalDigits) == nil
-            && !word.contains(where: { "@._/\\#~".contains($0) })
+        guard word.count > 1, word.count <= 64 else { return false }
+        // Letters, combining marks (Gujarati/Hindi matras),
+        // apostrophe and hyphen only. A token with anything
+        // else attached ("$teh", "hello,world", "teh😀") is
+        // not one word: checking it could replace the whole
+        // token and delete the symbol or second word.
+        return word.unicodeScalars.allSatisfy { scalar in
+            CharacterSet.letters.contains(scalar)
+                || CharacterSet.nonBaseCharacters.contains(scalar)
+                || scalar == "'" || scalar == "-"
+        }
     }
 
     private func correction(for word: String) -> String? {
