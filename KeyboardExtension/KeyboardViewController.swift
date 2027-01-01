@@ -139,6 +139,12 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     private var editGeneration = 0
     private var spaceDragMoved = false
     private var spaceCursorConsumed: CGFloat = 0
+    /// Generation of the space inserted on touch-down. If the
+    /// touch turns into a cursor drag, that space is removed
+    /// first — but only while nothing else was typed after it
+    /// (rollover letter), so deleteBackward can never eat a
+    /// letter instead of the space.
+    private var spaceInsertGeneration: Int?
     // Cached settings/theme: Shared.* reads probe the App Group
     // container and defaults suites on EVERY access, which put
     // file-system work on every key press. Refreshed on appear,
@@ -708,6 +714,15 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
         let space = makeSpecialKey(title: nil, systemImage: nil, action: #selector(spaceTapped))
         space.accessibilityLabel = "Space, drag to move cursor"
+        // Touch-DOWN like every other key: touch-up space lost
+        // rollover races — next letter finger down before the
+        // space finger lifted inserted the letter BEFORE the
+        // space ("wordnext "). A drag past the cursor
+        // threshold removes this space again (spacePanned).
+        space.removeTarget(self, action: #selector(spaceTapped),
+                           for: .touchUpInside)
+        space.addTarget(self, action: #selector(spaceTapped),
+                        for: .touchDown)
         let spacePan = UIPanGestureRecognizer(target: self, action: #selector(spacePanned(_:)))
         spacePan.cancelsTouchesInView = true
         space.addGestureRecognizer(spacePan)
@@ -939,16 +954,52 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // and the context snapshot is either still the captured
         // base (stale) or base + primary (fresh), with the
         // after-context unchanged (cursor did not move).
+        attemptLongPressReplace(button, secondary: secondary,
+                                gesture: gesture, retriesLeft: 2)
+    }
+
+    private func attemptLongPressReplace(
+        _ button: KeyButton, secondary: String,
+        gesture: UILongPressGestureRecognizer, retriesLeft: Int) {
         guard let primary = button.insertedOnTouchDown,
               button.insertGeneration == editGeneration,
               let insertTime = button.insertTime,
               Date().timeIntervalSince(insertTime) < 3,
-              (textDocumentProxy.selectedText ?? "").isEmpty,
-              contextMatchesPendingInsert(button, primary: primary)
+              (textDocumentProxy.selectedText ?? "").isEmpty
         else {
             // Rollover/deleted/cursor moved: inserting the
             // secondary here would leave a stray symbol.
             button.insertedOnTouchDown = nil
+            return
+        }
+        guard contextMatchesPendingInsert(button, primary: primary)
+        else {
+            // Intermediate snapshot: it caught up part-way
+            // (prior fast key reflected, this insert not yet),
+            // so neither stale nor fresh matches. The finger
+            // is still holding for the symbol — recheck
+            // shortly instead of dropping the replace, which
+            // looked like the original "only p" bug returning
+            // after fast typing. Generation + gesture state
+            // are revalidated, so a lift, rollover, or new
+            // touch on this key can never trigger it late.
+            if retriesLeft > 0 {
+                let generation = button.insertGeneration
+                DispatchQueue.main.asyncAfter(
+                    deadline: .now() + 0.2) { [weak self] in
+                    guard let self,
+                          gesture.state == .began
+                            || gesture.state == .changed,
+                          button.insertGeneration == generation
+                    else { return }
+                    self.attemptLongPressReplace(
+                        button, secondary: secondary,
+                        gesture: gesture,
+                        retriesLeft: retriesLeft - 1)
+                }
+            } else {
+                button.insertedOnTouchDown = nil
+            }
             return
         }
         editGeneration += 1
@@ -979,28 +1030,31 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             if now == base {
                 beforeOK = true // stale snapshot
             } else if now.hasSuffix(primary) {
-                // Fresh snapshot; tolerate truncation of a
-                // long context in either direction, and a
-                // base captured before fast-typed prior keys
-                // were reflected (base empty, now "as" when
-                // holding s). Generation + after-context +
-                // selection checks above cover cursor moves.
-                // A lone primary with a non-empty base is a
-                // cursor move, never truncation that extreme.
-                let nowBase = String(now.dropLast(primary.count))
-                beforeOK = base.isEmpty
-                    || (!nowBase.isEmpty
-                        && (base.hasSuffix(nowBase)
-                            || nowBase.hasSuffix(base)))
+                // Fresh snapshot. Do NOT require a suffix
+                // relationship to base: on a quick repeat
+                // long-press the base was captured before the
+                // previous replace settled (base "hellop",
+                // now "hello?p") and no relationship holds,
+                // so the second symbol was dropped. Generation
+                // + after-context + selection checks cover
+                // cursor moves. A lone primary with a
+                // non-empty base is still a cursor move,
+                // never truncation that extreme.
+                beforeOK = !(now == primary && !base.isEmpty)
             } else {
+                // Partial catch-up: rechecked by the caller.
                 beforeOK = false
             }
         case (nil, let now?):
             // Base unknown (proxy gave nil at touch-down):
+            // empty now is the stale empty field; otherwise
             // accept only a fresh-looking snapshot.
-            beforeOK = now.hasSuffix(primary)
-        case (_?, nil):
-            beforeOK = false // context vanished: field changed
+            beforeOK = now.isEmpty || now.hasSuffix(primary)
+        case let (base?, nil):
+            // Empty base + nil now is a representation flip
+            // of the empty field; a non-empty base vanishing
+            // means the field changed.
+            beforeOK = base.isEmpty
         }
         guard beforeOK else { return false }
         switch (button.contextAfterInsert,
@@ -1073,16 +1127,28 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     @objc private func spacePanned(_ gesture: UIPanGestureRecognizer) {
         // Drag on space bar moves the text cursor, like Apple.
-        // Cursor steps start only after a clear drag (24pt): a
-        // space tap with a small finger slide used to be eaten
-        // by the pan (cancelsTouchesInView) and insert nothing.
+        // Cursor steps start only after a clear drag (24pt).
+        // The space itself inserts on touch-down; crossing the
+        // threshold removes it again before stepping.
         switch gesture.state {
         case .began:
             spaceDragMoved = false
             spaceCursorConsumed = 0
         case .changed:
             let x = gesture.translation(in: gesture.view).x
-            if abs(x) > 24 { spaceDragMoved = true }
+            if abs(x) > 24, !spaceDragMoved {
+                spaceDragMoved = true
+                // It is a cursor drag, not a space tap: undo
+                // the touch-down space, unless a rollover
+                // letter was typed after it (generation moved),
+                // in which case deleting would eat that letter.
+                if spaceInsertGeneration == editGeneration {
+                    editGeneration += 1
+                    textDocumentProxy.deleteBackward()
+                    clearSuggestionsIfNeeded()
+                }
+                spaceInsertGeneration = nil
+            }
             guard spaceDragMoved else { return }
             // Steps count only travel BEYOND the 24pt threshold:
             // counting from zero made the cursor jump 3 chars
@@ -1096,11 +1162,14 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 clearSuggestionsIfNeeded()
             }
         case .ended:
-            // Small slide, no cursor step: it was a space tap.
-            if !spaceDragMoved { spaceTapped() }
+            // Space already inserted on touch-down (and removed
+            // again if this became a cursor drag): nothing to
+            // insert on release, or every tap would double.
             spaceDragMoved = false
+            spaceInsertGeneration = nil
         case .cancelled, .failed:
             spaceDragMoved = false
+            spaceInsertGeneration = nil
         default:
             break
         }
@@ -1119,6 +1188,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         feedback()
         // Word is complete now: this is the one check.
         updateSuggestions()
+        // Record AFTER any auto-correct edit above, so a
+        // following cursor drag can undo exactly this space.
+        spaceInsertGeneration = editGeneration
     }
 
     @objc private func returnTapped() {
@@ -2000,8 +2072,11 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
 
     func collectionView(_ collectionView: UICollectionView,
                         numberOfItemsInSection section: Int) -> Int {
-        emojiSearchActive ? filteredEmojis.count
-            : emojiCategories[section].emojis.count
+        if emojiSearchActive { return filteredEmojis.count }
+        // Guard like every other emoji access: a stale section
+        // after a search-state flip must return 0, not crash.
+        guard emojiCategories.indices.contains(section) else { return 0 }
+        return emojiCategories[section].emojis.count
     }
 
     func collectionView(_ collectionView: UICollectionView,
@@ -2667,6 +2742,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                         ? terms : []
                 }
             }
+            // Once per token, not once per index entry: this
+            // flatMap over the whole synonym table inside the
+            // ~1,800-entry loop was the search-typing lag.
+            let synonymSets = tokens.map { synonymTerms(for: $0) }
             var scored: [(score: Int, order: Int, emoji: String)] = []
             for (order, entry) in index.enumerated() {
                 // Word-prefix match, not raw substring: substring
@@ -2680,12 +2759,13 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
                 }
                 var score = 0
                 var ok = true
-                for token in tokens {
+                for (tokenIndex, token) in tokens.enumerated() {
                     if entry.emoji == token || entry.words.contains(token) {
                         score += 0 // exact word first
                     } else if matches(token) {
                         score += 1
-                    } else if synonymTerms(for: token).contains(where: matches) {
+                    } else if synonymSets[tokenIndex]
+                        .contains(where: matches) {
                         score += 2
                     } else {
                         ok = false; break
@@ -2843,6 +2923,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         if panel == .clipboard {
             returnToKeys(); return
         }
+        // Always open on All copies: leaving the panel on
+        // Pinned made a freshly copied item look missing.
+        clipboardTab = .all
         checkPasteboard()
         buildClipboardPanel()
         showPanel(.clipboard, animated: true)
@@ -2947,7 +3030,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             ])
 
             let text = UILabel()
-            text.text = item.text
+            // Display prefix only: measuring a 20k-char copy in
+            // every card slowed panel open; paste uses full text.
+            text.text = String(item.text.prefix(200))
             text.font = .systemFont(ofSize: 15)
             text.textColor = textColor
             text.numberOfLines = 2
@@ -3003,7 +3088,8 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
             // Text-area tap pastes; copy/pin/delete keep own tap areas.
             let paste = UIButton(type: .system)
             paste.backgroundColor = .clear
-            paste.accessibilityLabel = "Paste: \(item.text)"
+            paste.accessibilityLabel =
+                "Paste: \(String(item.text.prefix(200)))"
             paste.translatesAutoresizingMaskIntoConstraints = false
             card.addSubview(paste)
             NSLayoutConstraint.activate([
@@ -3058,7 +3144,10 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
         // same copy never prompts again.
         UserDefaults.standard.set(count,
             forKey: Shared.Key.lastPasteboardChangeCount)
-        if let text = pasteboard.string, !text.isEmpty {
+        // hasStrings is metadata (no prompt): a copied photo or
+        // file must not trigger Allow Paste for a nil string.
+        if pasteboard.hasStrings,
+           let text = pasteboard.string, !text.isEmpty {
             ClipboardStore.add(text)
         }
     }
@@ -3142,7 +3231,9 @@ final class KeyboardViewController: UIInputViewController, UIInputViewAudioFeedb
     /// Emails, URLs, codes and words with digits must never be
     /// "corrected" (auto-change on space could corrupt them).
     private func isCheckableWord(_ word: String) -> Bool {
-        word.count > 1
+        // Length cap: a pasted huge token must not run the
+        // checker synchronously on the space key.
+        word.count > 1 && word.count <= 64
             && word.rangeOfCharacter(from: .letters) != nil
             && word.rangeOfCharacter(from: .decimalDigits) == nil
             && !word.contains(where: { "@._/\\#~".contains($0) })
